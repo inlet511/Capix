@@ -1,0 +1,24 @@
+{
+  "name": "capix",
+  "version": "0.1.0",
+  "description": "A lightweight open-source Photoshop alternative",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "tauri": "tauri"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.5.0",
+    "@tauri-apps/plugin-dialog": "^2.2.3",
+    "@tauri-apps/plugin-fs": "^2.2.0"
+  },
+  "devDependencies": {
+    "@sveltejs/vite-plugin-svelte": "^5.0.3",
+    "@tauri-apps/cli": "^2.5.0",
+    "svelte": "^5.34.0",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5"
+  }
+}

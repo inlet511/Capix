@@ -1,0 +1,78 @@
+export interface Layer {
+  id: string;
+  name: string;
+  visible: boolean;
+  locked: boolean;
+  opacity: number; // 0-1
+  blendMode: BlendMode;
+  pixels: ImageData | null;
+}
+
+export type BlendMode =
+  | 'normal'
+  | 'multiply'
+  | 'screen'
+  | 'overlay'
+  | 'darken'
+  | 'lighten'
+  | 'color-dodge'
+  | 'color-burn'
+  | 'soft-light'
+  | 'hard-light'
+  | 'difference';
+
+export interface Document {
+  width: number;
+  height: number;
+  layers: Layer[];
+  activeLayerId: string | null;
+}
+
+let idCounter = 0;
+
+export function createLayer(
+  width: number,
+  height: number,
+  name?: string
+): Layer {
+  const id = `layer_${++idCounter}_${Date.now()}`;
+  const canvas = new OffscreenCanvas(width, height);
+  const ctx = canvas.getContext('2d')!;
+  const pixels = ctx.getImageData(0, 0, width, height);
+  return {
+    id,
+    name: name ?? `Layer ${idCounter}`,
+    visible: true,
+    locked: false,
+    opacity: 1,
+    blendMode: 'normal',
+    pixels,
+  };
+}
+
+// Build a layer whose pixels come from a raw RGBA buffer (e.g. a loaded image).
+export function createLayerFromPixels(
+  width: number,
+  height: number,
+  rgba: Uint8ClampedArray | Uint8Array,
+  name?: string,
+): Layer {
+  const layer = createLayer(width, height, name);
+  if (layer.pixels) layer.pixels.data.set(rgba);
+  return layer;
+}
+
+export function createDocument(width: number, height: number): Document {
+  const bg = createLayer(width, height, 'Background');
+  // Fill background white
+  if (bg.pixels) {
+    const data = bg.pixels.data;
+    for (let i = 0; i < data.length; i += 4) {
+      data[i] = 255;
+      data[i + 1] = 255;
+      data[i + 2] = 255;
+      data[i + 3] = 255;
+    }
+  }
+  return { width, height, layers: [bg], activeLayerId: bg.id };
+}
