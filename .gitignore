@@ -4,6 +4,9 @@ node_modules/
 # Frontend build output
 dist/
 
+# MCP server build output
+mcp-server/dist/
+
 # Rust / Tauri build output
 src-tauri/target/
 

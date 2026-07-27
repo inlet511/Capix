@@ -19,4 +19,6 @@ Capix 有一个 AI 友好的控制接口，让第三方程序/AI 在界面打开
 
 **设计原则**：所有操作收敛到命令注册表，UI 和 AI 走同一套代码——UI 能做的 AI 都能做且效果一致。新增功能时同步在注册表加命令。AI 接入先调 `list_commands` 拿能力清单（含参数 schema）。
 
+**MCP 适配层**：`mcp-server/`（独立 Node/TS 进程，stdio 传输）把命令暴露成 MCP 工具给 Claude Desktop / Codex / Cursor 等客户端。它是纯协议翻译，不含业务逻辑：`tools/list` ← 调 Capix 的 `list_commands` 动态生成（新命令自动出现），`tools/call` → 转发到 `POST /command`。工具名加 `capix_` 前缀。环境变量 `CAPIX_URL` 指定 Capix 地址（默认 `http://127.0.0.1:8787`）。客户端配置 `command: node, args: [<abs>/mcp-server/dist/index.js]`。用前需 `pnpm build`，且 Capix 窗口必须开着。一个内核两个门面：HTTP（通用/脚本）+ MCP（AI 客户端即插即用）。
+
 **安全**：只绑 loopback，外部机器访问不了；但本机任何进程无认证即可操作/导出。刻意开放。要加 token 认证的话在 ai_server.rs 加。相关：[[no-hmr-use-rebuild]]。

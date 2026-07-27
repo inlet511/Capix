@@ -1,0 +1,21 @@
+{
+  "name": "capix-mcp",
+  "version": "0.1.0",
+  "description": "MCP server exposing Capix editor commands to AI clients",
+  "type": "module",
+  "bin": {
+    "capix-mcp": "dist/index.js"
+  },
+  "files": ["dist"],
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/index.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.8.3"
+  }
+}
