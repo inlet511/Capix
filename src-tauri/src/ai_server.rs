@@ -1,7 +1,8 @@
 //! Local HTTP control server for AI / third-party automation.
 //!
 //! Binds to 127.0.0.1 only (loopback — not reachable from other machines) and
-//! accepts JSON commands. Each request is forwarded to the frontend via a Tauri
+//! accepts commands as JSON (`{command,args}`) or a single text/plain line
+//! (`name key=value ...`). Each request is forwarded to the frontend via a Tauri
 //! event; the frontend executes it against the live editor and calls back the
 //! `ai_command_result` command, which unblocks the waiting HTTP handler.
 //!
@@ -21,11 +22,18 @@ pub const DEFAULT_PORT: u16 = 8787;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A command dispatched from HTTP to the frontend.
+///
+/// Two shapes, distinguished by `line`:
+///   - JSON body: `command`/`args` are filled, `line` is None.
+///   - text/plain body: `line` holds the raw single-line command
+///     (`name key=value ...`) and the frontend parses it via the shared syntax.
 #[derive(Clone, Serialize)]
 pub struct CommandRequest {
     pub id: String,
     pub command: String,
     pub args: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<String>,
 }
 
 /// The result posted back by the frontend.
@@ -84,29 +92,52 @@ pub fn start(app: AppHandle, pending: PendingMap, port: u16) {
 
             // GET / — simple health/info endpoint.
             if method == tiny_http::Method::Get && url == "/" {
-                let body = r#"{"name":"Capix","status":"ok","endpoint":"POST /command {command,args}"}"#;
+                let body = r#"{"name":"Capix","status":"ok","endpoint":"POST /command — JSON {command,args} or text/plain 'name key=value'"}"#;
                 let _ = request.respond(json_response(200, body));
                 continue;
             }
 
-            // POST /command — dispatch a command.
+            // POST /command — dispatch a command. Body is either JSON
+            // (`{command,args}`) or a single text/plain line (`name key=value ...`),
+            // chosen by Content-Type.
             if method == tiny_http::Method::Post && url == "/command" {
+                let is_text = is_text_plain(&request);
                 let mut content = String::new();
                 if request.as_reader().read_to_string(&mut content).is_err() {
                     let _ = request.respond(json_response(400, r#"{"ok":false,"error":"cannot read body"}"#));
                     continue;
                 }
-                let parsed: Result<HttpCommand, _> = serde_json::from_str(&content);
-                let cmd = match parsed {
-                    Ok(c) => c,
-                    Err(e) => {
-                        let msg = format!(r#"{{"ok":false,"error":"invalid JSON: {}"}}"#, escape(&e.to_string()));
-                        let _ = request.respond(json_response(400, &msg));
+
+                let req = if is_text {
+                    let line = content.trim();
+                    if line.is_empty() {
+                        let _ = request.respond(json_response(400, r#"{"ok":false,"error":"empty command line"}"#));
                         continue;
+                    }
+                    // Frontend parses the line via the shared single-line syntax.
+                    CommandRequest {
+                        id: String::new(),
+                        command: String::new(),
+                        args: Value::Null,
+                        line: Some(line.to_string()),
+                    }
+                } else {
+                    match serde_json::from_str::<HttpCommand>(&content) {
+                        Ok(c) => CommandRequest {
+                            id: String::new(),
+                            command: c.command,
+                            args: c.args,
+                            line: None,
+                        },
+                        Err(e) => {
+                            let msg = format!(r#"{{"ok":false,"error":"invalid JSON: {}"}}"#, escape(&e.to_string()));
+                            let _ = request.respond(json_response(400, &msg));
+                            continue;
+                        }
                     }
                 };
 
-                let resp = dispatch(&app, &pending, cmd.command, cmd.args);
+                let resp = dispatch(&app, &pending, req);
                 let body = serde_json::to_string(&resp)
                     .unwrap_or_else(|_| r#"{"ok":false,"error":"serialize failed"}"#.to_string());
                 let status = if resp.ok { 200 } else { 400 };
@@ -120,12 +151,12 @@ pub fn start(app: AppHandle, pending: PendingMap, port: u16) {
 }
 
 /// Forward a command to the frontend and block until it responds (or times out).
-fn dispatch(app: &AppHandle, pending: &PendingMap, command: String, args: Value) -> CommandResponse {
+fn dispatch(app: &AppHandle, pending: &PendingMap, mut req: CommandRequest) -> CommandResponse {
     let id = uuid::Uuid::new_v4().to_string();
     let (tx, rx) = channel();
     pending.insert(id.clone(), tx);
 
-    let req = CommandRequest { id: id.clone(), command, args };
+    req.id = id.clone();
     if let Err(e) = app.emit("ai-command", req) {
         pending.take(&id);
         return CommandResponse {
@@ -146,6 +177,14 @@ fn dispatch(app: &AppHandle, pending: &PendingMap, command: String, args: Value)
             }
         }
     }
+}
+
+/// True when the request's Content-Type is text/plain (case-insensitive),
+/// selecting the single-line command syntax over JSON.
+fn is_text_plain(request: &tiny_http::Request) -> bool {
+    request.headers().iter().any(|h| {
+        h.field.equiv("Content-Type") && h.value.as_str().to_ascii_lowercase().contains("text/plain")
+    })
 }
 
 fn json_response(status: u16, body: &str) -> tiny_http::Response<std::io::Cursor<Vec<u8>>> {

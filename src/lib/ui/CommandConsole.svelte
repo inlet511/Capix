@@ -1,5 +1,6 @@
 <script lang="ts">
   import { runCommand, getCommands, type CommandInfo } from '../engine/commands';
+  import { parseCommandLine } from '../engine/parse-command';
 
   type Tab = 'console' | 'reference';
   let tab = $state<Tab>('console');
@@ -25,44 +26,6 @@
     )
   );
 
-  /**
-   * Parse a console line into a command name + args object.
-   *
-   * Supports two arg syntaxes after the command name:
-   *   fill_layer {"color":"#ff0000","alpha":128}   ← JSON object
-   *   fill_layer color=#ff0000 alpha=128           ← key=value pairs
-   * Bare `command` with no args runs with {}.
-   */
-  function parse(line: string): { name: string; args: Record<string, any> } {
-    const trimmed = line.trim();
-    const sp = trimmed.indexOf(' ');
-    if (sp < 0) return { name: trimmed, args: {} };
-    const name = trimmed.slice(0, sp);
-    const rest = trimmed.slice(sp + 1).trim();
-    if (!rest) return { name, args: {} };
-
-    if (rest.startsWith('{')) {
-      return { name, args: JSON.parse(rest) };
-    }
-    // key=value pairs. Values are coerced: numbers, booleans, else string.
-    const args: Record<string, any> = {};
-    for (const pair of rest.split(/\s+/)) {
-      const eq = pair.indexOf('=');
-      if (eq < 0) continue;
-      const key = pair.slice(0, eq);
-      const raw = pair.slice(eq + 1);
-      args[key] = coerce(raw);
-    }
-    return { name, args };
-  }
-
-  function coerce(raw: string): any {
-    if (raw === 'true') return true;
-    if (raw === 'false') return false;
-    if (raw !== '' && !isNaN(Number(raw))) return Number(raw);
-    return raw;
-  }
-
   async function submit() {
     const line = input.trim();
     if (!line) return;
@@ -71,7 +34,7 @@
 
     let entry: Entry;
     try {
-      const { name, args } = parse(line);
+      const { name, args } = parseCommandLine(line);
       const res = await runCommand(name, args);
       entry = {
         input: line,

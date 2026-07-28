@@ -14,6 +14,15 @@ export interface StrokeOptions {
   // painting color. Reuses all the same dab/coverage/spacing machinery so the
   // eraser has identical anti-aliasing and softness to the brush.
   erase?: boolean;
+  // Brush head shape (需求4): 'round' (default) or 'square'.
+  brushType?: 'round' | 'square';
+  // Dab spacing as a fraction of diameter (需求4). 0/undefined = auto (derived
+  // from hardness, the original behavior).
+  spacing?: number;
+  // Pencil mode (需求6): hard aliased edge — coverage is quantized to 0/255 at
+  // the 0.5 threshold (no anti-aliasing), spacing is tightened. The head shape
+  // still comes from brushType (square = classic pixel pencil, round = round).
+  pencil?: boolean;
 }
 
 export interface DirtyRect { minX: number; minY: number; maxX: number; maxY: number }
@@ -74,10 +83,13 @@ export class StrokeSession {
     const dx = x - this.last.x;
     const dy = y - this.last.y;
     const dist = Math.hypot(dx, dy);
-    // Spacing scales with softness: soft brushes need denser dabs to avoid
-    // scalloping along the stroke centerline.
+    // Spacing: user override (fraction of diameter) wins; else derived from
+    // softness (soft brushes need denser dabs to avoid scalloping). Pencil uses
+    // a tight default so hard edges stay continuous.
     const hardness = this.opts.hardness / 100;
-    const spacingFrac = 0.06 + 0.14 * hardness; // 6%..20% of diameter
+    const userSpacing = this.opts.spacing && this.opts.spacing > 0 ? this.opts.spacing : 0;
+    const autoFrac = this.opts.pencil ? 0.1 : (0.06 + 0.14 * hardness);
+    const spacingFrac = userSpacing || autoFrac;
     const spacing = Math.max(0.5, this.opts.size * spacingFrac);
     const steps = Math.max(1, Math.ceil(dist / spacing));
     for (let i = 1; i <= steps; i++) {
@@ -103,20 +115,29 @@ export class StrokeSession {
     const minY = Math.max(0, iy - rCeil);
     const maxY = Math.min(h - 1, iy + rCeil);
 
+    const square = this.opts.brushType === 'square';
+    const pencil = !!this.opts.pencil;
+
     for (let py = minY; py <= maxY; py++) {
       for (let px = minX; px <= maxX; px++) {
-        const dist = Math.hypot(px - x, py - y);
         let cov: number;
-        if (dist <= inner) {
-          cov = 1;
-        } else if (dist >= r) {
-          cov = 0;
+        if (square) {
+          // Square head: coverage from the max-axis (Chebyshev) distance so the
+          // dab is a box; same inner/outer falloff for a soft-edged square.
+          const d = Math.max(Math.abs(px - x), Math.abs(py - y));
+          if (d <= inner) cov = 1;
+          else if (d >= r) cov = 0;
+          else { const t = (d - inner) / (r - inner); cov = 1 - t * t * (3 - 2 * t); }
         } else {
-          const t = (dist - inner) / (r - inner);
-          cov = 1 - t * t * (3 - 2 * t); // smoothstep falloff
+          const dist = Math.hypot(px - x, py - y);
+          if (dist <= inner) cov = 1;
+          else if (dist >= r) cov = 0;
+          else { const t = (dist - inner) / (r - inner); cov = 1 - t * t * (3 - 2 * t); }
         }
+        // Pencil: hard aliased edge — snap coverage to fully on/off.
+        if (pencil) cov = cov >= 0.5 ? 1 : 0;
         if (cov <= 0) continue;
-        const a = Math.round(cov * 255);
+        const a = pencil ? 255 : Math.round(cov * 255);
         const bi = py * w + px;
         if (a > this.strokeBuf[bi]) this.strokeBuf[bi] = a;
       }

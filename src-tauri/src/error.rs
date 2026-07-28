@@ -9,6 +9,8 @@ pub enum AppError {
     Decode(String),
     #[error("Image encode error: {0}")]
     Encode(String),
+    #[error("Capix file error: {0}")]
+    Capix(String),
 }
 
 impl From<std::io::Error> for AppError {

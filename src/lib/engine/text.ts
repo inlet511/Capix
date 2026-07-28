@@ -15,6 +15,12 @@ export interface TextOptions {
   font: string;      // CSS font-family, e.g. 'sans-serif'
   size: number;      // px
   color: RGB;
+  // Distance (doc px) from the first line's box top down to its alphabetic
+  // baseline, measured off the live text element. When provided, glyphs are
+  // placed at exactly this offset so the raster matches the browser's inline
+  // layout pixel-for-pixel. Omitted for headless callers (AI text command),
+  // which fall back to the CSS half-leading formula.
+  firstBaseline?: number;
 }
 
 export interface RasterizedText {
@@ -46,19 +52,31 @@ export function rasterizeText(opts: TextOptions): RasterizedText | null {
   const fontSpec = `${opts.size}px '${opts.font}'`;
   const measure = new OffscreenCanvas(1, 1).getContext('2d')!;
   measure.font = fontSpec;
-  measure.textBaseline = 'top';
+  measure.textBaseline = 'alphabetic';
   let maxW = 0;
   for (const line of lines) {
     const w = measure.measureText(line).width;
     if (w > maxW) maxW = w;
   }
-  const lineH = opts.size * LINE_HEIGHT;
 
-  // CSS line-height:1.25 centers each line in a box of height lineH.
-  // half-leading is the gap above the first line's top edge in that box.
-  // We draw text at y=halfLeading so raster row 0 corresponds to the CSS
-  // line box top, matching what Range.getBoundingClientRect reports.
-  const halfLeading = (lineH - opts.size) / 2;
+  // Match the browser's inline layout instead of guessing it. CSS line-height
+  // (a multiplier) makes each line box `lineH` tall. Within that box the font's
+  // content area — its ascent+descent — is vertically centered, so the gap
+  // above the ascent (half-leading) is (lineH - (ascent+descent)) / 2. We draw
+  // on the alphabetic baseline at `halfLeading + ascent` so raster row 0 lines
+  // up with the CSS line box top that Range.getBoundingClientRect reports, and
+  // the glyphs sit exactly where the contenteditable put them.
+  const lineH = opts.size * LINE_HEIGHT;
+  // Baseline of the first line relative to raster row 0 (= the CSS line box
+  // top). Prefer the value measured off the live element; otherwise fall back
+  // to the CSS half-leading formula using the font's own metrics.
+  let firstBaseline = opts.firstBaseline;
+  if (firstBaseline == null) {
+    const m = measure.measureText('Ag|');
+    const ascent  = m.fontBoundingBoxAscent;
+    const descent = m.fontBoundingBoxDescent;
+    firstBaseline = (lineH - (ascent + descent)) / 2 + ascent;
+  }
   const bottomPad = Math.ceil(opts.size * 0.3);
   const width  = Math.max(1, Math.ceil(maxW) + 2);
   const height = Math.max(1, Math.ceil(lineH * lines.length) + bottomPad);
@@ -66,11 +84,11 @@ export function rasterizeText(opts: TextOptions): RasterizedText | null {
   const canvas = new OffscreenCanvas(width, height);
   const ctx = canvas.getContext('2d')!;
   ctx.font = fontSpec;
-  ctx.textBaseline = 'top';
+  ctx.textBaseline = 'alphabetic';
   const { r, g, b } = opts.color;
   ctx.fillStyle = `rgb(${r}, ${g}, ${b})`;
   for (let i = 0; i < lines.length; i++) {
-    ctx.fillText(lines[i], 0, halfLeading + i * lineH);
+    ctx.fillText(lines[i], 0, firstBaseline + i * lineH);
   }
 
   const pixels = ctx.getImageData(0, 0, width, height);

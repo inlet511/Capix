@@ -9,6 +9,7 @@
     { id: 'crop', label: '裁剪 (C)', icon: '⌗' },
     { id: 'eyedropper', label: '吸管 (I)', icon: '⚲' },
     { id: 'brush', label: '画笔 (B)', icon: '✎' },
+    { id: 'pencil', label: '铅笔 (N)', icon: '✐' },
     { id: 'eraser', label: '橡皮擦 (E)', icon: '⌫' },
     { id: 'bucket', label: '油漆桶 (G)', icon: '⬗' },
     { id: 'text', label: '文字 (T)', icon: 'T' },
@@ -19,6 +20,9 @@
     editor.activeTool = id;
   }
 </script>
+
+<!-- hidden native color inputs, triggered by clicking the swatches -->
+
 
 <div class="toolbar">
   {#each tools as tool}
@@ -32,9 +36,16 @@
     </button>
   {/each}
   <div class="spacer"></div>
-  <div class="color-swatches">
-    <input type="color" bind:value={editor.foregroundColor} title="前景色" />
-    <input type="color" bind:value={editor.backgroundColor} title="背景色" />
+  <!-- SAI/PS-style overlapping foreground/background swatches with swap + reset. -->
+  <div class="color-block">
+    <div class="swatch-stack">
+      <input class="swatch fg" type="color" bind:value={editor.foregroundColor} title="前景色" />
+      <input class="swatch bg" type="color" bind:value={editor.backgroundColor} title="背景色" />
+    </div>
+    <div class="color-ctrls">
+      <button class="mini" title="交换 (X)" onclick={() => editor.swapColors()}>⇄</button>
+      <button class="mini" title="默认黑白 (D)" onclick={() => editor.resetColors()}>◐</button>
+    </div>
   </div>
 </div>
 
@@ -68,19 +79,38 @@
     color: var(--text-active);
   }
   .spacer { flex: 1; }
-  .color-swatches {
+  .color-block {
     display: flex;
     flex-direction: column;
+    align-items: center;
     gap: 4px;
-    padding-bottom: 4px;
+    padding-bottom: 6px;
   }
-  .color-swatches input {
-    width: 28px;
-    height: 28px;
+  /* Overlapping foreground (front) + background (behind) swatches. */
+  .swatch-stack {
+    position: relative;
+    width: 34px;
+    height: 34px;
+  }
+  .swatch {
+    position: absolute;
+    width: 22px;
+    height: 22px;
     border: 1px solid var(--border);
-    border-radius: 4px;
+    border-radius: 3px;
     padding: 0;
     cursor: pointer;
     background: none;
   }
+  .swatch.fg { top: 0; left: 0; z-index: 2; }
+  .swatch.bg { bottom: 0; right: 0; z-index: 1; }
+  .color-ctrls { display: flex; gap: 2px; }
+  .mini {
+    width: 16px; height: 16px;
+    background: none; border: none;
+    color: var(--text-secondary);
+    cursor: pointer; font-size: 11px;
+    padding: 0; line-height: 1;
+  }
+  .mini:hover { color: var(--text-primary); }
 </style>

@@ -15,7 +15,11 @@ Capix 有一个 AI 友好的控制接口，让第三方程序/AI 在界面打开
 - `src/lib/engine/stroke.ts` — `StrokeSession`，UI 和 AI 命令共用的绘制引擎
 - `src/lib/bridge.ts` — 命令层访问 renderer 的桥（Canvas.svelte 挂载时注册 renderer）
 
-**端点**：`GET /` 健康检查；`POST /command` body `{command, args}` 返回 `{ok, result, error}`。
+**端点**：`GET /` 健康检查；`POST /command` 返回 `{ok, result, error}`。入参两种形式，靠 `Content-Type` 分流：
+- `application/json`：body `{command, args}`（原始形式，MCP 适配层仍走这个，向后兼容）
+- `text/plain`：单行 `命令名 键=值 ...`（如 `fill_layer color=#ff0000 alpha=128`），或 `命令名 {json}` 传嵌套/数组参数。这是给 AI/脚本省 token 的简写。
+
+单行语法的解析在 `src/lib/engine/parse-command.ts`（`parseCommandLine`/`coerce`），命令控制台和 HTTP listener 共用同一份，避免语法漂移。Rust 侧对 text/plain **不解析**，把整行放进 `CommandRequest.line` 透传给前端，由 `ai-listener.ts` 调 `parseCommandLine` 解析。值自动转型（数字/布尔/字符串）。响应结构（`{ok,result,error}`）刻意保留——那是结果不是命令，AI 要结构化读 `ok`/`error`。
 
 **设计原则**：所有操作收敛到命令注册表，UI 和 AI 走同一套代码——UI 能做的 AI 都能做且效果一致。新增功能时同步在注册表加命令。AI 接入先调 `list_commands` 拿能力清单（含参数 schema）。
 

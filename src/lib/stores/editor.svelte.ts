@@ -3,7 +3,14 @@ import type { Document, Layer, Command } from '../engine';
 import {
   beginPixelEdit, commit as commitPixelEdit, type PixelEditToken,
 } from '../engine/history-pixels';
-import { cropPixels } from '../engine/transform';
+import {
+  cropPixels, resamplePixels, applyPixelTransform,
+  transformLayerCentered, transformSelectedPixels, transformMask,
+} from '../engine/transform';
+import { createDocumentFromLayer } from '../engine/document';
+import {
+  type LayoutState, type DockZone, defaultLayout, mergeLayout,
+} from '../engine/layout';
 import { bridge } from '../bridge';
 import {
   selectAll as maskSelectAll, invert as maskInvert, isEmpty as maskIsEmpty,
@@ -17,7 +24,6 @@ class EditorState {
   panX = $state(0);
   panY = $state(0);
   activeTool = $state<string>('brush');
-  consoleOpen = $state(false);
   foregroundColor = $state('#000000');
   backgroundColor = $state('#ffffff');
   brushSize = $state(10);
@@ -49,25 +55,179 @@ class EditorState {
   moveOffsetY = $state(0);
 
   // ---- Panel layout ------------------------------------------------------
-  // Docked sizes (px). The layer panel docks on the right (width), the command
-  // console docks at the bottom (height). A drag handle adjusts these live.
-  layerPanelWidth = $state(260);
-  consoleHeight = $state(240);
-  // Floating state per panel: when floating is true the panel is a movable,
-  // resizable overlay at (x, y) with size (w, h) instead of docked.
-  layerPanelFloat = $state({ floating: false, x: 120, y: 80, w: 260, h: 360 });
-  consoleFloat = $state({ floating: false, x: 160, y: 120, w: 640, h: 260 });
+  // A single unified docking layout for every panel (color/layers/console):
+  // each panel's zone (left/right/bottom/floating/hidden), order, and float
+  // rect. Persisted to localStorage. See engine/layout.ts.
+  layout = $state<LayoutState>(defaultLayout());
+
+  // Panel drag-and-drop state (managed by App's document-level listeners). When
+  // dragPanelId is set, a panel titlebar is being dragged; dropZone is the zone
+  // the cursor is currently over (highlighted). Panel only sets dragPanelId on
+  // pointerdown; App drives the rest.
+  dragPanelId = $state<string | null>(null);
+  dropZone = $state<DockZone | null>(null);
+  dragStartX = 0;
+  dragStartY = 0;
 
   // Last-known canvas viewport size in CSS px, published by Canvas each frame.
   // Used for fit-to-window zoom (the store itself has no DOM access).
   viewportW = $state(800);
   viewportH = $state(600);
 
+  // Named dialog currently open (keybindings / canvas-size / image-size /
+  // adjustment id). Null = none. App.svelte renders the matching component.
+  dialog = $state<string | null>(null);
+  openDialog(name: string) { this.dialog = name; }
+  closeDialog() { this.dialog = null; }
+
+  // User-customizable keyboard shortcuts (需求1): actionId → combo string.
+  // Loaded from localStorage on construction, saved on every change.
+  keybindings = $state<Record<string, string>>({});
+
+  // Color swatches (需求10). Persisted to localStorage.
+  swatches = $state<string[]>([]);
+
+  // Swap foreground and background colors (X in PS).
+  swapColors() {
+    const fg = this.foregroundColor;
+    this.foregroundColor = this.backgroundColor;
+    this.backgroundColor = fg;
+  }
+  // Reset to default black/white (D in PS).
+  resetColors() {
+    this.foregroundColor = '#000000';
+    this.backgroundColor = '#ffffff';
+  }
+  loadSwatches(defaults: string[]) {
+    let saved: string[] | null = null;
+    try {
+      const raw = localStorage.getItem('capix.swatches');
+      if (raw) saved = JSON.parse(raw);
+    } catch { /* ignore */ }
+    this.swatches = saved ?? defaults;
+  }
+  addSwatch(color: string) {
+    if (this.swatches.includes(color)) return;
+    this.swatches = [...this.swatches, color];
+    this.saveSwatches();
+  }
+  removeSwatch(color: string) {
+    this.swatches = this.swatches.filter(c => c !== color);
+    this.saveSwatches();
+  }
+  private saveSwatches() {
+    try { localStorage.setItem('capix.swatches', JSON.stringify(this.swatches)); } catch { /* ignore */ }
+  }
+
+  // ---- Panel layout management ------------------------------------------
+  loadLayout() {
+    let saved: LayoutState | null = null;
+    try {
+      const raw = localStorage.getItem('capix.layout');
+      if (raw) saved = JSON.parse(raw);
+    } catch { /* ignore corrupt storage */ }
+    this.layout = mergeLayout(saved);
+  }
+  private saveLayout() {
+    try { localStorage.setItem('capix.layout', JSON.stringify(this.layout)); } catch { /* ignore */ }
+  }
+
+  // Panels currently in a docked zone, sorted by order.
+  panelsInZone(zone: DockZone): string[] {
+    return Object.values(this.layout.panels)
+      .filter(p => p.zone === zone)
+      .sort((a, b) => a.order - b.order)
+      .map(p => p.id);
+  }
+
+  // Move a panel into a docked zone at the end (or given order). Reflows orders.
+  movePanel(id: string, zone: DockZone, order?: number) {
+    const panels = { ...this.layout.panels };
+    const p = panels[id];
+    if (!p) return;
+    const dest = this.panelsInZone(zone).filter(pid => pid !== id);
+    const insertAt = order ?? dest.length;
+    dest.splice(insertAt, 0, id);
+    panels[id] = { ...p, zone };
+    // Renumber the destination zone.
+    dest.forEach((pid, i) => { panels[pid] = { ...panels[pid], order: i }; });
+    this.layout = { ...this.layout, panels };
+    this.saveLayout();
+  }
+
+  setPanelFloat(id: string) {
+    const panels = { ...this.layout.panels };
+    const p = panels[id];
+    if (!p) return;
+    panels[id] = { ...p, zone: 'floating' };
+    this.layout = { ...this.layout, panels };
+    this.saveLayout();
+  }
+
+  setPanelFloatRect(id: string, rect: { x: number; y: number; w: number; h: number }) {
+    const panels = { ...this.layout.panels };
+    const p = panels[id];
+    if (!p) return;
+    panels[id] = { ...p, float: rect };
+    this.layout = { ...this.layout, panels };
+    this.saveLayout();
+  }
+
+  hidePanel(id: string) {
+    const panels = { ...this.layout.panels };
+    const p = panels[id];
+    if (!p) return;
+    panels[id] = { ...p, zone: 'hidden' };
+    this.layout = { ...this.layout, panels };
+    this.saveLayout();
+  }
+
+  // Toggle a panel: hide if visible, else show in its last/default docked zone.
+  togglePanel(id: string, defaultZone: DockZone = 'right') {
+    const p = this.layout.panels[id];
+    if (!p) return;
+    if (p.zone === 'hidden') this.movePanel(id, defaultZone);
+    else this.hidePanel(id);
+  }
+
+  isPanelVisible(id: string): boolean {
+    return this.layout.panels[id]?.zone !== 'hidden';
+  }
+
+  setZoneSize(zone: 'left' | 'right' | 'bottom', px: number) {
+    const key = zone === 'left' ? 'leftWidth' : zone === 'right' ? 'rightWidth' : 'bottomHeight';
+    this.layout = { ...this.layout, [key]: Math.max(160, px) };
+    this.saveLayout();
+  }
+
+  resetLayout() {
+    this.layout = defaultLayout();
+    this.saveLayout();
+  }
+
+  // Pencil / brush head options (需求4, 需求6).
+  brushType = $state<'round' | 'square'>('round');
+  brushSpacing = $state(0);      // 0 = auto (hardness-derived); >0 = fraction override
+  pencilShape = $state<'round' | 'square'>('round');
+
+  // Unsaved-changes flag. Set on every committed pixel edit and structural
+  // change; cleared on replaceDocument and after a successful .capix save. The
+  // menu's "open" flow reads it to prompt before discarding.
+  dirty = $state(false);
+
   // Set to true by Canvas when a text float is pending; App.svelte's global
   // Esc handler reads this and calls the registered cancelTextFloat callback.
   hasTextFloat = $state(false);
   cancelTextFloatFn: (() => void) | null = null;
   confirmTextFloatFn: (() => void) | null = null;
+
+  // Crop tool: a pending (not-yet-applied) crop rect is being adjusted (需求2).
+  // App.svelte's Enter/Esc handler confirms/cancels via these callbacks, and
+  // OptionsBar reads cropPendingSize to show the new dimensions.
+  hasCropPending = $state(false);
+  cropPendingSize = $state<{ w: number; h: number } | null>(null);
+  confirmCropFn: (() => void) | null = null;
+  cancelCropFn: (() => void) | null = null;
   // Text-tool automation hooks — registered by Canvas.svelte on mount.
   beginTextFn: ((x: number, y: number, w: number, h: number) => void) | null = null;
   setTextValueFn: ((value: string) => void) | null = null;
@@ -78,12 +238,17 @@ class EditorState {
   // by the dialog buttons, then cleared.
   modal = $state<{
     message: string;
+    confirmLabel: string;
+    cancelLabel: string;
     onConfirm: () => void;
     onCancel: () => void;
   } | null>(null);
 
-  showModal(message: string, onConfirm: () => void, onCancel: () => void) {
-    this.modal = { message, onConfirm, onCancel };
+  showModal(
+    message: string, onConfirm: () => void, onCancel: () => void,
+    confirmLabel = '确定', cancelLabel = '取消',
+  ) {
+    this.modal = { message, onConfirm, onCancel, confirmLabel, cancelLabel };
   }
   closeModal() { this.modal = null; }
 
@@ -151,7 +316,7 @@ class EditorState {
   // reversible region-snapshot command onto the history stack.
   commitPixelEdit(token: PixelEditToken | null, description: string) {
     const cmd = commitPixelEdit(this.doc, token, description);
-    if (cmd) this.history.push(cmd);
+    if (cmd) { this.history.push(cmd); this.dirty = true; }
   }
 
   // One-shot helper for the command/scripted path: snapshot, run the mutation,
@@ -167,8 +332,12 @@ class EditorState {
     this.doc.activeLayerId = id;
   }
 
+  // Console panel visibility (backtick key / menu). Shows it in the bottom zone.
   toggleConsole() {
-    this.consoleOpen = !this.consoleOpen;
+    this.togglePanel('console', 'bottom');
+  }
+  get consoleOpen(): boolean {
+    return this.isPanelVisible('console');
   }
 
   setZoom(z: number) {
@@ -206,14 +375,43 @@ class EditorState {
     this.panY = 0;
   }
 
-  // Crop the whole document to (x, y, w, h): every layer's pixel buffer is
-  // resized to the crop rect, the document dimensions change, and the renderer
-  // is resized + all textures re-uploaded. The selection is cleared (its mask
-  // was sized to the old document). This is a structural change and is NOT
-  // undoable (like add/delete layer). Returns the new size.
-  cropDocument(x: number, y: number, w: number, h: number) {
-    const cx = Math.round(x), cy = Math.round(y);
-    const cw = Math.max(1, Math.round(w)), ch = Math.max(1, Math.round(h));
+  // Shared tail for every structural change (crop, canvas/image size, whole-doc
+  // rotate, replace document): resize the renderer, drop textures for layers no
+  // longer present, re-upload every current layer, and recenter the view. Pass
+  // the layer ids that existed *before* the change so their stale textures are
+  // freed (layer ids never collide, so leftover textures would leak otherwise).
+  rebuildAfterStructuralChange(oldLayerIds: string[] = []) {
+    bridge.resize(this.doc.width, this.doc.height);
+    const currentIds = new Set(this.doc.layers.map(l => l.id));
+    for (const id of oldLayerIds) {
+      if (!currentIds.has(id)) bridge.removeLayer(id);
+    }
+    for (const layer of this.doc.layers) {
+      if (layer.pixels) bridge.uploadLayer(layer.id, layer.pixels);
+    }
+    this.resetView();
+    this.dirty = true;
+  }
+
+  // Replace the entire document (open image as new doc / open .capix). Frees the
+  // old layers' GPU textures, resets history and selection, and rebuilds the
+  // renderer. This is the single funnel for "start fresh with a new document".
+  replaceDocument(newDoc: Document) {
+    const oldIds = this.doc.layers.map(l => l.id);
+    this.doc = newDoc;
+    this.clearSelection();
+    this.history.clear();
+    this.rebuildAfterStructuralChange(oldIds);
+    this.dirty = false;
+  }
+
+  // Resize the canvas to a rectangle (cx, cy, cw, ch) in current-document space.
+  // cx/cy may be negative and cw/ch larger than the document, in which case the
+  // extra area is transparent (canvas-size grow); a sub-rect crops (canvas-size
+  // shrink / crop tool). Pixels are NOT scaled. Structural, non-undoable.
+  resizeCanvasTo(cx: number, cy: number, cw: number, ch: number) {
+    cx = Math.round(cx); cy = Math.round(cy);
+    cw = Math.max(1, Math.round(cw)); ch = Math.max(1, Math.round(ch));
     for (const layer of this.doc.layers) {
       if (!layer.pixels) continue;
       layer.pixels = cropPixels(layer.pixels, this.doc.width, this.doc.height, cx, cy, cw, ch);
@@ -221,21 +419,149 @@ class EditorState {
     this.doc.width = cw;
     this.doc.height = ch;
     this.clearSelection();
-    bridge.resize(cw, ch);
-    for (const layer of this.doc.layers) {
-      if (layer.pixels) bridge.uploadLayer(layer.id, layer.pixels);
-    }
-    this.resetView();
+    this.rebuildAfterStructuralChange();
     return { width: cw, height: ch };
   }
 
-  // ---- Panel docking helpers --------------------------------------------
-  toggleLayerFloat() {
-    this.layerPanelFloat = { ...this.layerPanelFloat, floating: !this.layerPanelFloat.floating };
+  // Crop the whole document to (x, y, w, h). Thin wrapper over resizeCanvasTo.
+  cropDocument(x: number, y: number, w: number, h: number) {
+    return this.resizeCanvasTo(x, y, w, h);
   }
-  toggleConsoleFloat() {
-    this.consoleFloat = { ...this.consoleFloat, floating: !this.consoleFloat.floating };
+
+  // Canvas size with a 9-box anchor. newW/newH is the target size; anchorCol and
+  // anchorRow are each 0 | 0.5 | 1 selecting where the existing content sits
+  // within the new canvas. Grows with transparent padding / crops accordingly.
+  resizeCanvas(newW: number, newH: number, anchorCol = 0.5, anchorRow = 0.5) {
+    const dw = Math.round(newW) - this.doc.width;
+    const dh = Math.round(newH) - this.doc.height;
+    const cx = -Math.round(dw * anchorCol);
+    const cy = -Math.round(dh * anchorRow);
+    return this.resizeCanvasTo(cx, cy, newW, newH);
   }
+
+  // Image size: resample every layer to (newW, newH), scaling the pixels.
+  // Structural, non-undoable. Uses bilinear (premultiplied) resampling.
+  resizeImage(newW: number, newH: number) {
+    const dw = Math.max(1, Math.round(newW)), dh = Math.max(1, Math.round(newH));
+    const ow = this.doc.width, oh = this.doc.height;
+    for (const layer of this.doc.layers) {
+      if (!layer.pixels) continue;
+      layer.pixels = resamplePixels(layer.pixels, ow, oh, dw, dh);
+    }
+    this.doc.width = dw;
+    this.doc.height = dh;
+    this.clearSelection();
+    this.rebuildAfterStructuralChange();
+    return { width: dw, height: dh };
+  }
+
+  // Rotate/flip the active layer (需求5). If a selection is active, only the
+  // selected pixels are transformed (lift → transform about the selection bbox
+  // center → paste), matching how move_layer branches on selection. Otherwise
+  // the whole layer is transformed in place. Document dimensions never change
+  // (a ±90 layer rotation is re-centered into the doc-sized buffer, clipping
+  // overflow). Undoable via recordPixelEdit.
+  transformLayer(op: 'cw' | 'ccw' | '180' | 'flipH' | 'flipV') {
+    const layer = this.activeLayer;
+    if (!layer?.pixels || layer.locked) return;
+    const w = this.doc.width, h = this.doc.height;
+    const mask = this.selectionData;
+    this.recordPixelEdit('变换图层', () => {
+      if (mask) {
+        transformSelectedPixels(layer.pixels!, w, h, mask, op);
+        this.setSelection(transformMask(mask, w, h, op));
+      } else {
+        transformLayerCentered(layer.pixels!, w, h, op);
+      }
+      bridge.uploadLayer(layer.id, layer.pixels!);
+    }, layer);
+  }
+
+  // Rotate/flip the whole document (all layers). ±90 swaps width/height. This is
+  // structural (dims may change) and non-undoable, matching crop/resize.
+  transformDocument(op: 'cw' | 'ccw' | '180' | 'flipH' | 'flipV') {
+    const ow = this.doc.width, oh = this.doc.height;
+    for (const layer of this.doc.layers) {
+      if (!layer.pixels) continue;
+      layer.pixels = applyPixelTransform(layer.pixels, ow, oh, op);
+    }
+    if (op === 'cw' || op === 'ccw') {
+      this.doc.width = oh;
+      this.doc.height = ow;
+    }
+    this.clearSelection();
+    this.rebuildAfterStructuralChange();
+    return { width: this.doc.width, height: this.doc.height };
+  }
+
+  // ---- Adjustment preview (需求9) ---------------------------------------
+  // The snapshot token for the adjustment dialog currently open. The dialog
+  // calls previewAdjustment(fn) on every param change: it restores the pristine
+  // pixels from the snapshot, runs fn to recompute from scratch (avoids
+  // compounding), and re-uploads. Confirm commits to history; cancel restores.
+  private _adjToken: PixelEditToken | null = null;
+
+  beginAdjustment(): boolean {
+    const layer = this.activeLayer;
+    if (!layer?.pixels || layer.locked) return false;
+    this._adjToken = this.beginPixelEdit(layer);
+    return this._adjToken !== null;
+  }
+
+  // Recompute the preview: restore pristine pixels, run the adjustment, upload.
+  previewAdjustment(apply: (img: ImageData, mask: Uint8Array | null) => void) {
+    const token = this._adjToken;
+    const layer = this.activeLayer;
+    if (!token || !layer?.pixels) return;
+    layer.pixels.data.set(token.before);
+    apply(layer.pixels, this.selectionData);
+    bridge.uploadLayer(layer.id, layer.pixels);
+  }
+
+  commitAdjustment(description: string) {
+    const token = this._adjToken;
+    this._adjToken = null;
+    if (token) this.commitPixelEdit(token, description);
+  }
+
+  cancelAdjustment() {
+    const token = this._adjToken;
+    this._adjToken = null;
+    const layer = this.activeLayer;
+    if (token && layer?.pixels) {
+      layer.pixels.data.set(token.before);
+      bridge.uploadLayer(layer.id, layer.pixels);
+    }
+  }
+
+  // ---- Keybindings (需求1) ----------------------------------------------
+  // Load saved bindings merged over the defaults (so new actions added in code
+  // still get their default key even if the saved map predates them).
+  loadKeybindings(defaults: Record<string, string>) {
+    let saved: Record<string, string> = {};
+    try {
+      const raw = localStorage.getItem('capix.keybindings');
+      if (raw) saved = JSON.parse(raw);
+    } catch { /* ignore corrupt storage */ }
+    this.keybindings = { ...defaults, ...saved };
+  }
+
+  setKeybinding(actionId: string, combo: string) {
+    this.keybindings = { ...this.keybindings, [actionId]: combo };
+    this.saveKeybindings();
+  }
+
+  resetKeybindings(defaults: Record<string, string>) {
+    this.keybindings = { ...defaults };
+    this.saveKeybindings();
+  }
+
+  private saveKeybindings() {
+    try {
+      localStorage.setItem('capix.keybindings', JSON.stringify(this.keybindings));
+    } catch { /* ignore */ }
+  }
+
 }
 
 export const editor = new EditorState();

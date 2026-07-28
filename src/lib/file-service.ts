@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { open, save } from '@tauri-apps/plugin-dialog';
 import { editor } from './stores/editor.svelte';
-import { createLayerFromPixels } from './engine';
+import { createLayerFromPixels, createDocumentFromLayer } from './engine';
 import { bridge } from './bridge';
 
 interface LoadedImage {
@@ -59,15 +59,35 @@ function blitInto(
   }
 }
 
-// Prompt for a file and open it as a new layer.
+// Open an image file as a brand-new document, REPLACING the current one (需求3).
+// The new document is exactly the image's size with a single background layer.
+export async function openImageAsDocument(path: string): Promise<void> {
+  const img = await invoke<LoadedImage>('load_image', { path });
+  const rgba = new Uint8ClampedArray(img.pixels);
+  const doc = createDocumentFromLayer(img.width, img.height, rgba, baseName(path));
+  editor.replaceDocument(doc);
+}
+
+// Prompt for a file and open it as a NEW document (replacing current). If the
+// current document has unsaved changes, prompt first (save .capix / discard).
 export async function openImageDialog(): Promise<void> {
   const path = await open({
     multiple: false,
     filters: [{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'webp'] }],
   });
-  if (typeof path === 'string') {
-    await openImageAsLayer(path);
-  }
+  if (typeof path !== 'string') return;
+  await guardUnsaved(() => openImageAsDocument(path));
+}
+
+// If the document is dirty, ask the user before discarding it. Runs `proceed`
+// either immediately (clean) or after they confirm. Uses the in-app modal.
+async function guardUnsaved(proceed: () => void | Promise<void>): Promise<void> {
+  if (!editor.dirty) { await proceed(); return; }
+  editor.showModal(
+    '当前文档有未保存的修改，打开新文件将丢弃这些修改。是否继续？',
+    () => { void proceed(); },
+    () => { /* cancelled */ },
+  );
 }
 
 // Flatten all visible layers into one RGBA buffer (linear-space source-over).

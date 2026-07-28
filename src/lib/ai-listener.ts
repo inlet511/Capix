@@ -1,11 +1,15 @@
 import { listen } from '@tauri-apps/api/event';
 import { invoke } from '@tauri-apps/api/core';
 import { runCommand } from './engine/commands';
+import { parseCommandLine } from './engine/parse-command';
 
 interface AiCommandPayload {
   id: string;
   command: string;
   args: Record<string, any>;
+  // Present for text/plain requests: a raw single-line command to parse here,
+  // using the same syntax as the in-app console.
+  line?: string | null;
 }
 
 /**
@@ -17,8 +21,16 @@ interface AiCommandPayload {
  */
 export async function startAiListener(): Promise<() => void> {
   const unlisten = await listen<AiCommandPayload>('ai-command', async (event) => {
-    const { id, command, args } = event.payload;
-    const res = await runCommand(command, args ?? {});
+    const { id, command, args, line } = event.payload;
+    let res: Awaited<ReturnType<typeof runCommand>>;
+    try {
+      // A `line` means a text/plain request; parse it with the shared syntax.
+      // Parsing can throw (bad JSON args), so it lives inside the try.
+      const parsed = line ? parseCommandLine(line) : { name: command, args: args ?? {} };
+      res = await runCommand(parsed.name, parsed.args);
+    } catch (e) {
+      res = { ok: false, error: e instanceof Error ? e.message : String(e) };
+    }
     try {
       await invoke('ai_command_result', {
         id,

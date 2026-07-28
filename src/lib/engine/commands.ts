@@ -5,8 +5,10 @@ import { StrokeSession, hexToRgb } from './stroke';
 import { bucketFill, solidFill } from './fill';
 import { shiftPixels, moveSelectedPixels } from './transform';
 import { rasterizeText, blitText } from './text';
+import * as adj from './adjustments';
 import { rasterizeRect, rasterizeEllipse, rasterizePolygon, magicWandSelect } from './selection';
-import { openImageAsLayer, exportImage } from '../file-service';
+import { openImageAsLayer, openImageAsDocument, exportImage } from '../file-service';
+import { saveCapix, openCapix } from '../capix-service';
 
 /**
  * Unified command registry.
@@ -93,7 +95,7 @@ def({
   params: {
     tool: { type: 'string', description: '工具 id', required: true,
       enum: ['move', 'marquee', 'lasso', 'wand', 'crop', 'eyedropper',
-             'brush', 'eraser', 'bucket', 'text', 'zoom'] },
+             'brush', 'pencil', 'eraser', 'bucket', 'text', 'zoom'] },
   },
   handler: ({ tool }) => { editor.activeTool = tool; return { tool }; },
 });
@@ -157,27 +159,33 @@ def({
     hardness: { type: 'number', description: '硬度 0-100，默认用当前画笔' },
     color: { type: 'string', description: '十六进制颜色，默认前景色' },
     erase: { type: 'boolean', description: '是否擦除模式，默认 false' },
+    brushType: { type: 'string', description: '笔头形状', enum: ['round', 'square'] },
+    spacing: { type: 'number', description: '间距（直径的比例 0-1，0=自动）' },
+    pencil: { type: 'boolean', description: '铅笔模式（硬边无抗锯齿），默认 false' },
   },
-  handler: ({ points, size, hardness, color, erase = false }) => {
+  handler: ({ points, size, hardness, color, erase = false, brushType, spacing, pencil = false }) => {
     const layer = requireActiveLayer();
     if (!Array.isArray(points) || points.length === 0)
       throw new Error('points 必须是非空数组');
-    editor.recordPixelEdit(erase ? '橡皮擦' : '画笔', () => {
+    editor.recordPixelEdit(pencil ? '铅笔' : (erase ? '橡皮擦' : '画笔'), () => {
       const stroke = new StrokeSession(
         layer.pixels!, editor.doc.width, editor.doc.height,
         {
           size: size ?? editor.brushSize,
-          hardness: hardness ?? editor.brushHardness,
+          hardness: pencil ? 100 : (hardness ?? editor.brushHardness),
           color: hexToRgb(color ?? editor.foregroundColor),
           mask: editor.selectionData,
           erase: !!erase,
+          brushType: (brushType as 'round' | 'square') ?? editor.brushType,
+          spacing: spacing ?? editor.brushSpacing,
+          pencil: !!pencil,
         },
       );
       stroke.begin(points[0].x, points[0].y);
       for (let i = 1; i < points.length; i++) stroke.to(points[i].x, points[i].y);
       bridge.uploadLayer(layer.id, layer.pixels!);
     }, layer);
-    return { drawn: points.length, erase: !!erase };
+    return { drawn: points.length, erase: !!erase, pencil: !!pencil };
   },
 });
 
@@ -514,6 +522,42 @@ def({
 });
 
 def({
+  name: 'rotate_document',
+  description: '旋转整个文档（所有图层）。±90 会交换文档宽高。不可撤销，会清除选区。',
+  params: {
+    dir: { type: 'string', description: '方向', required: true, enum: ['cw', 'ccw', '180'] },
+  },
+  handler: ({ dir }) => editor.transformDocument(dir),
+});
+
+def({
+  name: 'flip_document',
+  description: '镜像整个文档（所有图层）。不可撤销，会清除选区。',
+  params: {
+    axis: { type: 'string', description: '轴', required: true, enum: ['h', 'v'] },
+  },
+  handler: ({ axis }) => editor.transformDocument(axis === 'v' ? 'flipV' : 'flipH'),
+});
+
+def({
+  name: 'rotate_layer',
+  description: '旋转激活图层。若有选区则只旋转选区内像素（绕选区中心）。文档尺寸不变（±90 居中裁切）。可撤销。',
+  params: {
+    dir: { type: 'string', description: '方向', required: true, enum: ['cw', 'ccw', '180'] },
+  },
+  handler: ({ dir }) => { editor.transformLayer(dir); return { ok: true }; },
+});
+
+def({
+  name: 'flip_layer',
+  description: '镜像激活图层。若有选区则只镜像选区内像素。可撤销。',
+  params: {
+    axis: { type: 'string', description: '轴', required: true, enum: ['h', 'v'] },
+  },
+  handler: ({ axis }) => { editor.transformLayer(axis === 'v' ? 'flipV' : 'flipH'); return { ok: true }; },
+});
+
+def({
   name: 'crop',
   description: '将整个文档裁剪到给定矩形（文档坐标）。所有图层随之裁剪，文档尺寸变为矩形大小。此操作不可撤销，会清除当前选区。',
   params: {
@@ -526,6 +570,118 @@ def({
     if (width < 1 || height < 1) throw new Error('裁剪尺寸必须为正');
     return editor.cropDocument(x, y, width, height);
   },
+});
+
+def({
+  name: 'resize_canvas',
+  description: '修改画布大小（不缩放像素，按锚点扩展透明区或裁切）。不可撤销，清除选区。',
+  params: {
+    width: { type: 'number', description: '新宽度 px', required: true },
+    height: { type: 'number', description: '新高度 px', required: true },
+    anchorCol: { type: 'number', description: '水平锚点 0/0.5/1，默认 0.5' },
+    anchorRow: { type: 'number', description: '垂直锚点 0/0.5/1，默认 0.5' },
+  },
+  handler: ({ width, height, anchorCol = 0.5, anchorRow = 0.5 }) => {
+    if (width < 1 || height < 1) throw new Error('尺寸必须为正');
+    return editor.resizeCanvas(width, height, anchorCol, anchorRow);
+  },
+});
+
+def({
+  name: 'resize_image',
+  description: '缩放整个图像（所有图层双线性重采样到新尺寸）。不可撤销，清除选区。',
+  params: {
+    width: { type: 'number', description: '新宽度 px', required: true },
+    height: { type: 'number', description: '新高度 px', required: true },
+  },
+  handler: ({ width, height }) => {
+    if (width < 1 || height < 1) throw new Error('尺寸必须为正');
+    return editor.resizeImage(width, height);
+  },
+});
+
+// ---- Adjustments (需求9) -------------------------------------------------
+// Destructive, applied to the active layer, respecting the selection, undoable.
+
+function recordAdjust(desc: string, apply: (img: ImageData, mask: Uint8Array | null) => void) {
+  const layer = requireActiveLayer();
+  editor.recordPixelEdit(desc, () => {
+    apply(layer.pixels!, editor.selectionData);
+    bridge.uploadLayer(layer.id, layer.pixels!);
+  }, layer);
+  return { ok: true };
+}
+
+def({
+  name: 'adjust_brightness_contrast',
+  description: '调整激活图层的亮度/对比度（尊重选区，可撤销）。',
+  params: {
+    brightness: { type: 'number', description: '亮度 -100..100', default: 0 },
+    contrast: { type: 'number', description: '对比度 -100..100', default: 0 },
+  },
+  handler: ({ brightness = 0, contrast = 0 }) =>
+    recordAdjust('亮度/对比度', (img, mask) => adj.brightnessContrast(img, brightness, contrast, mask)),
+});
+
+def({
+  name: 'adjust_levels',
+  description: '色阶调整（尊重选区，可撤销）。',
+  params: {
+    inBlack: { type: 'number', description: '输入黑点 0..254', default: 0 },
+    inWhite: { type: 'number', description: '输入白点 1..255', default: 255 },
+    gamma: { type: 'number', description: '灰度 0.1..9.99', default: 1 },
+    outBlack: { type: 'number', description: '输出黑点 0..255', default: 0 },
+    outWhite: { type: 'number', description: '输出白点 0..255', default: 255 },
+  },
+  handler: ({ inBlack = 0, inWhite = 255, gamma = 1, outBlack = 0, outWhite = 255 }) =>
+    recordAdjust('色阶', (img, mask) => adj.levels(img, inBlack, inWhite, gamma, outBlack, outWhite, mask)),
+});
+
+def({
+  name: 'adjust_exposure',
+  description: '曝光度调整，单位档（尊重选区，可撤销）。',
+  params: { stops: { type: 'number', description: '曝光档 -5..5', default: 0 } },
+  handler: ({ stops = 0 }) => recordAdjust('曝光度', (img, mask) => adj.exposure(img, stops, mask)),
+});
+
+def({
+  name: 'adjust_saturation',
+  description: '饱和度调整（尊重选区，可撤销）。',
+  params: { amount: { type: 'number', description: '饱和度 -100..100', default: 0 } },
+  handler: ({ amount = 0 }) => recordAdjust('饱和度', (img, mask) => adj.saturation(img, amount, mask)),
+});
+
+def({
+  name: 'adjust_color_balance',
+  description: '色彩平衡：红/绿/蓝偏移（尊重选区，可撤销）。',
+  params: {
+    r: { type: 'number', description: '红 -100..100', default: 0 },
+    g: { type: 'number', description: '绿 -100..100', default: 0 },
+    b: { type: 'number', description: '蓝 -100..100', default: 0 },
+  },
+  handler: ({ r = 0, g = 0, b = 0 }) =>
+    recordAdjust('色彩平衡', (img, mask) => adj.colorBalance(img, r, g, b, mask)),
+});
+
+def({
+  name: 'adjust_black_white',
+  description: '将激活图层转为黑白灰度（尊重选区，可撤销）。',
+  params: {},
+  handler: () => recordAdjust('黑白', (img, mask) => adj.blackWhite(img, mask)),
+});
+
+def({
+  name: 'adjust_invert',
+  description: '反相激活图层颜色（尊重选区，可撤销）。',
+  params: {},
+  handler: () => recordAdjust('反相', (img, mask) => adj.invert(img, mask)),
+});
+
+def({
+  name: 'adjust_threshold',
+  description: '阈值：按亮度二值化为黑白（尊重选区，可撤销）。',
+  params: { level: { type: 'number', description: '阈值 1..255', default: 128 } },
+  handler: ({ level = 128 }) => recordAdjust('阈值', (img, mask) => adj.threshold(img, level, mask)),
 });
 
 def({
@@ -600,6 +756,42 @@ def({
   handler: async ({ path }) => {
     const id = await openImageAsLayer(path);
     return { layerId: id };
+  },
+});
+
+def({
+  name: 'open_image_as_document',
+  description: '打开一个图片作为全新文档，替换当前文档（不叠加图层）。文档尺寸=图片尺寸。',
+  params: {
+    path: { type: 'string', description: '图片文件的绝对路径', required: true },
+  },
+  handler: async ({ path }) => {
+    await openImageAsDocument(path);
+    return { ok: true, width: editor.doc.width, height: editor.doc.height };
+  },
+});
+
+def({
+  name: 'save_capix',
+  description: '将当前文档（含所有图层）保存为原生 .capix 文件（zip + 每层 PNG）。',
+  params: {
+    path: { type: 'string', description: '保存的绝对路径（.capix）', required: true },
+  },
+  handler: async ({ path }) => {
+    await saveCapix(path);
+    return { saved: path };
+  },
+});
+
+def({
+  name: 'open_capix',
+  description: '打开一个 .capix 文件，替换当前文档（恢复完整图层栈）。',
+  params: {
+    path: { type: 'string', description: '.capix 文件的绝对路径', required: true },
+  },
+  handler: async ({ path }) => {
+    await openCapix(path);
+    return { ok: true, layers: editor.doc.layers.length };
   },
 });
 

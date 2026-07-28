@@ -1,40 +1,42 @@
 <script lang="ts">
   import { editor } from '../stores/editor.svelte';
+  import NumberField from './NumberField.svelte';
 </script>
 
 <div class="options-bar">
   {#if editor.activeTool === 'brush' || editor.activeTool === 'eraser'}
-    <div class="option">
-      <label for="brush-size">直径</label>
-      <input
-        id="brush-size"
-        type="range"
-        min="1" max="500" step="1"
-        bind:value={editor.brushSize} />
-      <input
-        class="num"
-        type="number"
-        min="1" max="500"
-        bind:value={editor.brushSize} />
-      <span class="unit">px</span>
-    </div>
-
+    <NumberField label="直径" unit="px" min={1} max={500} slider bind:value={editor.brushSize} />
     <div class="divider"></div>
-
+    <NumberField label="硬度" unit="%" min={0} max={100} slider bind:value={editor.brushHardness} />
+    <div class="divider"></div>
     <div class="option">
-      <label for="brush-hardness">硬度</label>
-      <input
-        id="brush-hardness"
-        type="range"
-        min="0" max="100" step="1"
-        bind:value={editor.brushHardness} />
-      <input
-        class="num"
-        type="number"
-        min="0" max="100"
-        bind:value={editor.brushHardness} />
-      <span class="unit">%</span>
+      <label for="brush-type">笔头</label>
+      <select id="brush-type" class="select" bind:value={editor.brushType}>
+        <option value="round">圆形</option>
+        <option value="square">方形</option>
+      </select>
     </div>
+    <div class="divider"></div>
+    <NumberField label="间距" unit="%" min={0} max={100} slider
+      value={Math.round(editor.brushSpacing * 100)}
+      onchange={(v) => editor.brushSpacing = v / 100} />
+    <span class="hint">间距 0 = 自动</span>
+  {:else if editor.activeTool === 'pencil'}
+    <NumberField label="直径" unit="px" min={1} max={500} slider bind:value={editor.brushSize} />
+    <div class="divider"></div>
+    <div class="option">
+      <label for="pencil-shape">笔头</label>
+      <select id="pencil-shape" class="select" bind:value={editor.pencilShape}>
+        <option value="round">圆形</option>
+        <option value="square">方形</option>
+      </select>
+    </div>
+    <div class="divider"></div>
+    <NumberField label="间距" unit="%" min={0} max={100} slider
+      value={Math.round(editor.brushSpacing * 100)}
+      onchange={(v) => editor.brushSpacing = v / 100} />
+    <div class="divider"></div>
+    <span class="hint">硬边像素铅笔，无抗锯齿</span>
   {:else if editor.activeTool === 'move'}
     <span class="hint">拖拽移动当前图层（移出画布的部分会被裁掉）</span>
   {:else if editor.activeTool === 'bucket'}
@@ -48,19 +50,7 @@
 
     {#if editor.bucketMode === 'similar'}
       <div class="divider"></div>
-      <div class="option">
-        <label for="bucket-tol">容差</label>
-        <input
-          id="bucket-tol"
-          type="range"
-          min="0" max="255" step="1"
-          bind:value={editor.bucketTolerance} />
-        <input
-          class="num"
-          type="number"
-          min="0" max="255"
-          bind:value={editor.bucketTolerance} />
-      </div>
+      <NumberField label="容差" min={0} max={255} slider bind:value={editor.bucketTolerance} />
       <div class="divider"></div>
       <span class="hint">在选区内点击填充相近颜色</span>
     {:else}
@@ -78,20 +68,7 @@
 
     <div class="divider"></div>
 
-    <div class="option">
-      <label for="marquee-feather">羽化</label>
-      <input
-        id="marquee-feather"
-        type="range"
-        min="0" max="100" step="1"
-        bind:value={editor.marqueeFeather} />
-      <input
-        class="num"
-        type="number"
-        min="0" max="500"
-        bind:value={editor.marqueeFeather} />
-      <span class="unit">px</span>
-    </div>
+    <NumberField label="羽化" unit="px" min={0} max={500} slider bind:value={editor.marqueeFeather} />
 
     <div class="divider"></div>
 
@@ -99,19 +76,7 @@
             disabled={!editor.hasSelection}>取消选区</button>
     <button class="btn" onclick={() => editor.invertSelection()}>反选</button>
   {:else if editor.activeTool === 'wand'}
-    <div class="option">
-      <label for="wand-tol">容差</label>
-      <input
-        id="wand-tol"
-        type="range"
-        min="0" max="255" step="1"
-        bind:value={editor.wandTolerance} />
-      <input
-        class="num"
-        type="number"
-        min="0" max="255"
-        bind:value={editor.wandTolerance} />
-    </div>
+    <NumberField label="容差" min={0} max={255} slider bind:value={editor.wandTolerance} />
     <div class="divider"></div>
     <span class="hint">点击选中相近颜色的连通区域</span>
   {:else if editor.activeTool === 'lasso'}
@@ -121,7 +86,14 @@
   {:else if editor.activeTool === 'zoom'}
     <span class="hint">点击放大，Alt+点击缩小</span>
   {:else if editor.activeTool === 'crop'}
-    <span class="hint">拖出矩形裁剪画布（不可撤销）</span>
+    {#if editor.cropPendingSize}
+      <span class="hint">新尺寸 {editor.cropPendingSize.w} × {editor.cropPendingSize.h}</span>
+      <div class="divider"></div>
+      <button class="btn" onclick={() => editor.confirmCropFn?.()}>确认裁剪 (Enter)</button>
+      <button class="btn" onclick={() => editor.cancelCropFn?.()}>取消 (Esc)</button>
+    {:else}
+      <span class="hint">拖出裁剪框后可拖动手柄调整，回车确认（不可撤销）</span>
+    {/if}
   {:else if editor.activeTool === 'text'}
     <div class="option">
       <label for="text-font">字体</label>
@@ -140,16 +112,7 @@
       </select>
     </div>
     <div class="divider"></div>
-    <div class="option">
-      <label for="text-size">字号</label>
-      <input
-        id="text-size"
-        type="number"
-        min="4" max="512"
-        class="num"
-        bind:value={editor.textSize} />
-      <span class="unit">px</span>
-    </div>
+    <NumberField label="字号" unit="px" min={4} max={512} bind:value={editor.textSize} />
     <div class="divider"></div>
     <span class="hint">点击画布开始输入，回车确认落层</span>
   {:else}

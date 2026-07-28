@@ -30,8 +30,18 @@
   // Lasso freehand path (flat [x0,y0,x1,y1,...] in document coords).
   let lasso: number[] | null = null;
 
-  // Crop drag rect (document coords).
+  // Crop drag rect while first dragging out the box (document coords). Once the
+  // drag ends this becomes null and `cropRect` (the pending, adjustable rect)
+  // takes over.
   let crop: { x0: number; y0: number; x1: number; y1: number } | null = null;
+
+  // Pending crop rect (normalized left/top/right/bottom in doc coords). Shown
+  // with draggable handles until the user confirms (Enter) or cancels (Esc).
+  // PS-style: dragging out a box doesn't crop immediately.
+  let cropRect = $state<{ left: number; top: number; right: number; bottom: number } | null>(null);
+  // Which handle is being dragged: corner/edge id, or 'move' for the whole box.
+  let cropDrag: { handle: string; startX: number; startY: number;
+                  start: { left: number; top: number; right: number; bottom: number } } | null = null;
 
   // Text tool: an active input box placed at a document point.
   // `boxed` = true means user dragged a fixed-size box; false = click → auto-width.
@@ -73,6 +83,10 @@
   let boundaryVersion = -1;
   let antsPhase = 0; // animated dash offset for marching ants
 
+  // Last cursor position in doc space, for the brush/pencil shape preview
+  // (需求4). Null when the pointer is outside the canvas.
+  let cursorDoc: { x: number; y: number } | null = null;
+
   onMount(() => {
     renderer = new Renderer(canvasEl);
     renderer.resize(editor.doc.width, editor.doc.height);
@@ -83,6 +97,8 @@
     bridge.attachRenderer(renderer);
     editor.cancelTextFloatFn  = cancelTextFloat;
     editor.confirmTextFloatFn = confirmTextFloat;
+    editor.confirmCropFn = confirmCrop;
+    editor.cancelCropFn  = cancelCrop;
     editor.beginTextFn = (x, y, w, h) => {
       textEntry = { docX: x, docY: y, docW: w || 200, docH: h || 60, boxed: !!(w && h), value: '' };
       editor.activeTool = 'text';
@@ -101,6 +117,8 @@
       bridge.attachRenderer(null);
       editor.cancelTextFloatFn = null;
       editor.confirmTextFloatFn = null;
+      editor.confirmCropFn = null;
+      editor.cancelCropFn = null;
       renderer.destroy();
     };
   });
@@ -253,24 +271,66 @@
       ctx.setLineDash([]);
     }
 
-    // Crop preview: darken everything outside the crop rect, outline the rect.
+    // Crop preview: darken everything outside the crop rect, outline the rect,
+    // draw rule-of-thirds guides. Works for both the live rubber-band drag
+    // (`crop`) and the pending adjustable rect (`cropRect`).
+    let cropScreen: { x: number; y: number; w: number; h: number } | null = null;
     if (crop) {
       const a = docToScreen(crop.x0, crop.y0, vw, vh);
       const b = docToScreen(crop.x1, crop.y1, vw, vh);
-      const x = Math.min(a.x, b.x), y = Math.min(a.y, b.y);
-      const w = Math.abs(b.x - a.x), h = Math.abs(b.y - a.y);
+      cropScreen = { x: Math.min(a.x, b.x), y: Math.min(a.y, b.y),
+                     w: Math.abs(b.x - a.x), h: Math.abs(b.y - a.y) };
+    } else if (cropRect) {
+      const a = docToScreen(cropRect.left, cropRect.top, vw, vh);
+      const b = docToScreen(cropRect.right, cropRect.bottom, vw, vh);
+      cropScreen = { x: a.x, y: a.y, w: b.x - a.x, h: b.y - a.y };
+    }
+    if (cropScreen) {
+      const { x, y, w, h } = cropScreen;
       // Dim overlay with a clear "hole" for the kept region.
       ctx.fillStyle = 'rgba(0, 0, 0, 0.5)';
       ctx.beginPath();
       ctx.rect(0, 0, vw, vh);
       ctx.rect(x, y, w, h);
       ctx.fill('evenodd');
+      // Rule-of-thirds guides inside the kept region.
+      ctx.strokeStyle = 'rgba(255,255,255,0.35)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      for (let i = 1; i <= 2; i++) {
+        ctx.moveTo(x + (w * i) / 3, y); ctx.lineTo(x + (w * i) / 3, y + h);
+        ctx.moveTo(x, y + (h * i) / 3); ctx.lineTo(x + w, y + (h * i) / 3);
+      }
+      ctx.stroke();
       // Outline.
       ctx.strokeStyle = '#ffffff';
       ctx.lineWidth = 1;
       ctx.strokeRect(x + 0.5, y + 0.5, w, h);
     }
 
+    // Brush/pencil shape preview following the cursor (需求4). Draws the head
+    // outline (circle or square) sized by the current brush diameter and zoom.
+    const paintTool = editor.activeTool === 'brush' || editor.activeTool === 'eraser' || editor.activeTool === 'pencil';
+    if (paintTool && cursorDoc) {
+      const c = docToScreen(cursorDoc.x, cursorDoc.y, vw, vh);
+      const rad = (editor.brushSize / 2) * editor.zoom;
+      const isSquare = editor.activeTool === 'pencil'
+        ? editor.pencilShape === 'square'
+        : editor.brushType === 'square';
+      const drawShape = () => {
+        ctx.beginPath();
+        if (isSquare) ctx.rect(c.x - rad, c.y - rad, rad * 2, rad * 2);
+        else ctx.ellipse(c.x, c.y, Math.max(0.5, rad), Math.max(0.5, rad), 0, 0, Math.PI * 2);
+        ctx.stroke();
+      };
+      // Black halo (2px) under a white 1px line for contrast on any background.
+      ctx.strokeStyle = 'rgba(0,0,0,0.6)';
+      ctx.lineWidth = 2;
+      drawShape();
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 1;
+      drawShape();
+    }
   }
 
   function screenToDoc(sx: number, sy: number): { x: number; y: number } {
@@ -311,6 +371,21 @@
     editor.zoom = newZoom;
   }
 
+  // Measure the client-Y of the first line's alphabetic baseline by briefly
+  // inserting a zero-height inline-block (vertical-align:baseline) at the very
+  // start of the content. Such a box's top edge sits on the line's baseline.
+  // The probe is inserted and removed within one synchronous layout, so the
+  // user never sees it and the content is left unchanged.
+  function measureFirstBaseline(el: HTMLElement): number | null {
+    const probe = document.createElement('span');
+    probe.style.cssText =
+      'display:inline-block;width:0;height:0;vertical-align:baseline;';
+    el.insertBefore(probe, el.firstChild);
+    const top = probe.getBoundingClientRect().top;
+    el.removeChild(probe);
+    return Number.isFinite(top) ? top : null;
+  }
+
   // Rasterize the open text entry into a new PendingFloat.
   // The text is NOT baked into the layer yet; each float has its own ✓✕ handle.
   function commitText() {
@@ -319,14 +394,20 @@
     const value = entry.value.trim();
     if (!value) { textEntry = null; return; }
 
-    // Measure where the first character's ink actually starts on screen,
-    // then back-project to doc space. This is the ground truth — no guessing
-    // about line-height, half-leading, or browser internals.
+    // Ask the browser where the live text actually sits — no guessing about
+    // line-height, half-leading, or font metrics. From one Range measurement
+    // we take two numbers, both in the same client-coordinate frame:
+    //   - line box top  → back-projected to doc space as `inkDocY` (positions
+    //     raster row 0, which is the line box top)
+    //   - first baseline → distance from that top, handed to the rasterizer so
+    //     canvas draws glyphs at the exact same offset the browser used.
+    // Because both come from the same measurement, the raster overlays the
+    // preview pixel-for-pixel regardless of DPI or metric-table differences.
     let inkDocY = entry.docY;
+    let firstBaseline: number | undefined;
     const el = textInputEl;
     if (el) {
       const containerRect = containerEl.getBoundingClientRect();
-      // Put a Range around the first character and read its top edge.
       const range = document.createRange();
       const textNode = el.firstChild;
       if (textNode && textNode.nodeType === Node.TEXT_NODE) {
@@ -334,12 +415,14 @@
         range.setEnd(textNode, 1);
         const rr = range.getBoundingClientRect();
         if (rr.height > 0) {
-          // rr.top is the screen-Y of the top of the first character's line box.
           const screenY = rr.top - containerRect.top;
-          // Convert back to doc space using the inverse of docToScreen.
           const viewCY = editor.viewportH / 2;
           const docCY  = editor.doc.height / 2;
           inkDocY = (screenY - viewCY - editor.panY) / editor.zoom + docCY;
+          // Read the alphabetic baseline of the first line via a zero-width
+          // probe span, then express it in doc px (divide out zoom).
+          const bl = measureFirstBaseline(el);
+          if (bl != null) firstBaseline = (bl - rr.top) / editor.zoom;
         }
       }
     }
@@ -351,6 +434,7 @@
       font: editor.textFont,
       size: editor.textSize,
       color: hexToRgb(editor.foregroundColor),
+      firstBaseline,
     });
     if (!raster) return;
 
@@ -406,6 +490,74 @@
   }
 
   function cancelText() { textEntry = null; }
+
+  // ---- Crop pending-rect adjustment (需求2) ------------------------------
+  function setCropPending(rect: { left: number; top: number; right: number; bottom: number }) {
+    cropRect = rect;
+    editor.hasCropPending = true;
+    editor.cropPendingSize = {
+      w: Math.round(rect.right - rect.left),
+      h: Math.round(rect.bottom - rect.top),
+    };
+  }
+
+  function confirmCrop() {
+    if (!cropRect) return;
+    const { left, top, right, bottom } = cropRect;
+    cropRect = null;
+    editor.hasCropPending = false;
+    editor.cropPendingSize = null;
+    const l = Math.max(0, Math.min(left, right));
+    const t = Math.max(0, Math.min(top, bottom));
+    const r = Math.min(editor.doc.width, Math.max(left, right));
+    const b = Math.min(editor.doc.height, Math.max(top, bottom));
+    if (r - l >= 1 && b - t >= 1) editor.cropDocument(l, t, r - l, b - t);
+  }
+
+  function cancelCrop() {
+    cropRect = null;
+    cropDrag = null;
+    editor.hasCropPending = false;
+    editor.cropPendingSize = null;
+  }
+
+  // Pointer-down on a crop handle. `handle` is one of the 8 handles ('nw','n',
+  // 'ne','e','se','s','sw','w') or 'move' for dragging the whole rect.
+  function onCropHandleDown(e: PointerEvent, handle: string) {
+    e.stopPropagation();
+    e.preventDefault();
+    if (!cropRect) return;
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    cropDrag = { handle, startX: e.clientX, startY: e.clientY, start: { ...cropRect } };
+  }
+
+  function onCropHandleMove(e: PointerEvent) {
+    if (!cropDrag || !cropRect) return;
+    const dx = (e.clientX - cropDrag.startX) / editor.zoom;
+    const dy = (e.clientY - cropDrag.startY) / editor.zoom;
+    const s = cropDrag.start;
+    let { left, top, right, bottom } = s;
+    const h = cropDrag.handle;
+    if (h === 'move') {
+      left = s.left + dx; right = s.right + dx;
+      top = s.top + dy; bottom = s.bottom + dy;
+    } else {
+      if (h.includes('w')) left = s.left + dx;
+      if (h.includes('e')) right = s.right + dx;
+      if (h.includes('n')) top = s.top + dy;
+      if (h.includes('s')) bottom = s.bottom + dy;
+    }
+    // Keep left<right, top<bottom (allow flipping past each other gracefully).
+    setCropPending({
+      left: Math.min(left, right), right: Math.max(left, right),
+      top: Math.min(top, bottom), bottom: Math.max(top, bottom),
+    });
+  }
+
+  function onCropHandleUp(e: PointerEvent) {
+    cropDrag = null;
+    (e.currentTarget as HTMLElement).releasePointerCapture?.(e.pointerId);
+  }
 
   // Measure and resize the textarea synchronously so the browser never gets a
   // chance to auto-scroll before the new size is applied.
@@ -567,6 +719,10 @@
     }
 
     if (e.button === 0 && editor.activeTool === 'crop') {
+      // While a pending crop rect is being adjusted, canvas clicks are ignored
+      // (handles sit on top and handle their own pointer events). Re-dragging a
+      // new box requires confirming/cancelling the current one first.
+      if (cropRect) return;
       canvasEl.setPointerCapture(e.pointerId);
       const p = screenToDoc(sx, sy);
       crop = { x0: p.x, y0: p.y, x1: p.x, y1: p.y };
@@ -633,18 +789,22 @@
       return;
     }
 
-    if (e.button === 0 && (editor.activeTool === 'brush' || editor.activeTool === 'eraser')) {
+    if (e.button === 0 && (editor.activeTool === 'brush' || editor.activeTool === 'eraser' || editor.activeTool === 'pencil')) {
       const layer = editor.activeLayer;
       if (!layer || !layer.pixels || layer.locked) return;
       canvasEl.setPointerCapture(e.pointerId);
       // Snapshot before the stroke starts; committed on pointer-up.
       editToken = editor.beginPixelEdit(layer);
+      const pencil = editor.activeTool === 'pencil';
       stroke = new StrokeSession(layer.pixels, editor.doc.width, editor.doc.height, {
         size: editor.brushSize,
-        hardness: editor.brushHardness,
+        hardness: pencil ? 100 : editor.brushHardness,
         color: hexToRgb(editor.foregroundColor),
         mask: editor.selectionData,
         erase: editor.activeTool === 'eraser',
+        brushType: pencil ? editor.pencilShape : editor.brushType,
+        spacing: editor.brushSpacing,
+        pencil,
       });
       const p = screenToDoc(sx, sy);
       stroke.begin(p.x, p.y);
@@ -656,6 +816,10 @@
     const rect = containerEl.getBoundingClientRect();
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
+
+    // Track the cursor for the brush shape preview (all tools; overlay only
+    // draws the ring for paint tools).
+    cursorDoc = screenToDoc(sx, sy);
 
     if (isPanning) {
       editor.panX += e.clientX - lastMouse.x;
@@ -708,7 +872,7 @@
       return;
     }
 
-    if (stroke && (editor.activeTool === 'brush' || editor.activeTool === 'eraser')) {
+    if (stroke && (editor.activeTool === 'brush' || editor.activeTool === 'eraser' || editor.activeTool === 'pencil')) {
       const layer = editor.activeLayer;
       if (!layer) return;
       const p = screenToDoc(sx, sy);
@@ -796,10 +960,11 @@
       const top = Math.max(0, Math.min(y0, y1));
       const right = Math.min(editor.doc.width, Math.max(x0, x1));
       const bottom = Math.min(editor.doc.height, Math.max(y0, y1));
-      const w = right - left, h = bottom - top;
-      // Ignore a tiny drag (accidental click); require a real rectangle.
-      if (w >= 2 && h >= 2) {
-        editor.cropDocument(left, top, w, h);
+      // Ignore a tiny drag (accidental click); require a real rectangle. A real
+      // drag enters the pending state with adjustable handles (PS-style) — it
+      // does NOT crop until the user confirms.
+      if (right - left >= 2 && bottom - top >= 2) {
+        setCropPending({ left, top, right, bottom });
       }
     }
 
@@ -817,11 +982,45 @@
 
 <div class="canvas-container" bind:this={containerEl}>
   <canvas bind:this={canvasEl}
+          class:brush-cursor={editor.activeTool === 'brush' || editor.activeTool === 'eraser' || editor.activeTool === 'pencil'}
           onwheel={handleWheel}
           onpointerdown={handlePointerDown}
           onpointermove={handlePointerMove}
-          onpointerup={handlePointerUp}></canvas>
+          onpointerup={handlePointerUp}
+          onpointerleave={() => { cursorDoc = null; }}></canvas>
   <canvas class="overlay" bind:this={overlayEl}></canvas>
+
+  {#if cropRect}
+    {@const tl = docToScreen(cropRect.left, cropRect.top, editor.viewportW, editor.viewportH)}
+    {@const br = docToScreen(cropRect.right, cropRect.bottom, editor.viewportW, editor.viewportH)}
+    {@const bw = br.x - tl.x}
+    {@const bh = br.y - tl.y}
+    <!-- Move region (whole box). Handles sit on top of it. -->
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div class="crop-move"
+         style="left:{tl.x}px; top:{tl.y}px; width:{bw}px; height:{bh}px;"
+         onpointerdown={(e) => onCropHandleDown(e, 'move')}
+         onpointermove={onCropHandleMove}
+         onpointerup={onCropHandleUp}></div>
+    {#each [['nw',0,0],['n',0.5,0],['ne',1,0],['e',1,0.5],['se',1,1],['s',0.5,1],['sw',0,1],['w',0,0.5]] as [h, fx, fy]}
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <div class="crop-handle crop-{h}"
+           style="left:{tl.x + bw * (fx as number)}px; top:{tl.y + bh * (fy as number)}px;"
+           onpointerdown={(e) => onCropHandleDown(e, h as string)}
+           onpointermove={onCropHandleMove}
+           onpointerup={onCropHandleUp}></div>
+    {/each}
+    <!-- Confirm / cancel bar below the box. -->
+    <div class="crop-bar" style="left:{tl.x}px; top:{br.y + 6}px;">
+      <span class="crop-size">{editor.cropPendingSize?.w} × {editor.cropPendingSize?.h}</span>
+      <button class="text-handle-btn confirm" title="确定 (Enter)"
+              onpointerdown={(e) => e.stopPropagation()}
+              onpointerup={(e) => { e.stopPropagation(); confirmCrop(); }}>✓</button>
+      <button class="text-handle-btn cancel" title="取消 (Esc)"
+              onpointerdown={(e) => e.stopPropagation()}
+              onpointerup={(e) => { e.stopPropagation(); cancelCrop(); }}>✕</button>
+    </div>
+  {/if}
 
   {#each pendingFloats as pf (pf.id)}
     {@const hp = docToScreen(pf.anchor.x, pf.anchor.y, editor.viewportW, editor.viewportH)}
@@ -891,6 +1090,8 @@
     position: relative;
     cursor: crosshair;
   }
+  /* Paint tools hide the OS cursor so only the brush ring shows (PS-style). */
+  canvas.brush-cursor { cursor: none; }
   canvas {
     position: absolute;
     top: 0;
@@ -909,6 +1110,43 @@
     gap: 2px;
     z-index: 10;
     user-select: none;
+  }
+  /* Crop pending-rect handles (需求2). */
+  .crop-move {
+    position: absolute;
+    z-index: 9;
+    cursor: move;
+  }
+  .crop-handle {
+    position: absolute;
+    width: 12px;
+    height: 12px;
+    margin-left: -6px;
+    margin-top: -6px;
+    background: #fff;
+    border: 1px solid #333;
+    border-radius: 2px;
+    z-index: 11;
+  }
+  .crop-nw, .crop-se { cursor: nwse-resize; }
+  .crop-ne, .crop-sw { cursor: nesw-resize; }
+  .crop-n, .crop-s { cursor: ns-resize; }
+  .crop-e, .crop-w { cursor: ew-resize; }
+  .crop-bar {
+    position: absolute;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    z-index: 12;
+    user-select: none;
+  }
+  .crop-size {
+    background: rgba(0,0,0,0.7);
+    color: #fff;
+    font-size: 11px;
+    padding: 3px 8px;
+    border-radius: 3px;
+    white-space: nowrap;
   }
   .text-handle-drag {
     background: var(--accent);

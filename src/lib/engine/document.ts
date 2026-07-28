@@ -76,3 +76,15 @@ export function createDocument(width: number, height: number): Document {
   }
   return { width, height, layers: [bg], activeLayerId: bg.id };
 }
+
+// Build a fresh single-layer document from a raw RGBA buffer (a loaded image).
+// Used when opening a plain image "as a new document" (replacing the current
+// one) — the layer is exactly document-sized so the paint/selection invariant
+// holds immediately.
+export function createDocumentFromLayer(
+  width: number, height: number,
+  rgba: Uint8ClampedArray | Uint8Array, name?: string,
+): Document {
+  const layer = createLayerFromPixels(width, height, rgba, name ?? 'Background');
+  return { width, height, layers: [layer], activeLayerId: layer.id };
+}

@@ -6,6 +6,11 @@ export { SRGB_TO_LINEAR, linearToSrgbByte } from './color';
 export { StrokeSession, hexToRgb } from './stroke';
 export type { RGB, StrokeOptions, DirtyRect } from './stroke';
 export { bucketFill, solidFill } from './fill';
-export { shiftPixels, liftSelection, pasteFloat, moveSelectedPixels, cropPixels } from './transform';
+export {
+  shiftPixels, liftSelection, pasteFloat, moveSelectedPixels, cropPixels,
+  resamplePixels, rotate90, rotate180, flipH, flipV, applyPixelTransform,
+} from './transform';
+export type { PixelTransformOp } from './transform';
+export { createDocumentFromLayer } from './document';
 export { rasterizeText, blitText } from './text';
 export type { TextOptions, RasterizedText } from './text';
