@@ -39,6 +39,7 @@ class EditorState {
   // Text tool options (text color is the foreground color).
   textFont = $state('sans-serif');
   textSize = $state(48);
+  systemFonts = $state<{ label: string; family: string }[]>([]);
 
   // Live move-tool drag offset for the active layer, in document pixels. The
   // render loop reads this each frame to translate the layer on the GPU; on
@@ -61,6 +62,30 @@ class EditorState {
   // Used for fit-to-window zoom (the store itself has no DOM access).
   viewportW = $state(800);
   viewportH = $state(600);
+
+  // Set to true by Canvas when a text float is pending; App.svelte's global
+  // Esc handler reads this and calls the registered cancelTextFloat callback.
+  hasTextFloat = $state(false);
+  cancelTextFloatFn: (() => void) | null = null;
+  confirmTextFloatFn: (() => void) | null = null;
+  // Text-tool automation hooks — registered by Canvas.svelte on mount.
+  beginTextFn: ((x: number, y: number, w: number, h: number) => void) | null = null;
+  setTextValueFn: ((value: string) => void) | null = null;
+  getTextStateFn: (() => { entry: unknown; hasFloat: boolean }) | null = null;
+
+  // In-app modal dialog (replaces window.confirm which is suppressed in WebView2).
+  // When non-null, App.svelte renders the dialog. onConfirm/onCancel are called
+  // by the dialog buttons, then cleared.
+  modal = $state<{
+    message: string;
+    onConfirm: () => void;
+    onCancel: () => void;
+  } | null>(null);
+
+  showModal(message: string, onConfirm: () => void, onCancel: () => void) {
+    this.modal = { message, onConfirm, onCancel };
+  }
+  closeModal() { this.modal = null; }
 
   // The active selection mask is held off the reactive graph (it's a large
   // buffer that changes wholesale, not field-by-field). UI and the canvas

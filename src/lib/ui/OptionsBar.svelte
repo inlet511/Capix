@@ -125,12 +125,18 @@
   {:else if editor.activeTool === 'text'}
     <div class="option">
       <label for="text-font">字体</label>
-      <select id="text-font" class="select" bind:value={editor.textFont}>
-        <option value="sans-serif">Sans</option>
-        <option value="serif">Serif</option>
-        <option value="monospace">Mono</option>
-        <option value="'Microsoft YaHei', sans-serif">微软雅黑</option>
-        <option value="'SimSun', serif">宋体</option>
+      <select id="text-font" class="select font-select" bind:value={editor.textFont}>
+        {#if editor.systemFonts.length > 0}
+          {#each editor.systemFonts as font}
+            <option value={font.family}>{font.label}</option>
+          {/each}
+        {:else}
+          <option value="sans-serif">Sans-serif</option>
+          <option value="serif">Serif</option>
+          <option value="monospace">Monospace</option>
+          <option value="'Microsoft YaHei', sans-serif">微软雅黑</option>
+          <option value="'SimSun', serif">宋体</option>
+        {/if}
       </select>
     </div>
     <div class="divider"></div>
@@ -145,7 +151,7 @@
       <span class="unit">px</span>
     </div>
     <div class="divider"></div>
-    <span class="hint">点击画布输入文字，回车确认</span>
+    <span class="hint">点击画布开始输入，回车确认落层</span>
   {:else}
     <span class="hint">
       {editor.activeTool} 工具
@@ -193,6 +199,7 @@
     padding: 2px 4px;
     font-size: 11px;
   }
+  .font-select { width: 160px; }
   .btn {
     background: var(--bg-tertiary);
     border: 1px solid var(--border);
@@ -204,6 +211,8 @@
   }
   .btn:hover:not(:disabled) { background: var(--accent); color: var(--text-active); }
   .btn:disabled { opacity: 0.4; cursor: default; }
+  .btn-confirm { background: var(--accent); color: var(--text-active); }
+  .btn-confirm:hover { opacity: 0.85; }
   .unit {
     color: var(--text-secondary);
     font-size: 11px;

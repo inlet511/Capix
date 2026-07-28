@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { editor } from '../stores/editor.svelte';
   import { Renderer } from '../canvas/renderer';
   import { StrokeSession, hexToRgb, bucketFill, solidFill } from '../engine';
@@ -33,11 +33,26 @@
   // Crop drag rect (document coords).
   let crop: { x0: number; y0: number; x1: number; y1: number } | null = null;
 
-  // Text tool: an active input box placed at a document point. `textEntry` holds
-  // the document-space anchor + current draft while the floating <textarea> is
-  // open; committing rasterizes it into the active layer.
-  let textEntry = $state<{ docX: number; docY: number; value: string } | null>(null);
-  let textInputEl = $state<HTMLTextAreaElement | undefined>();
+  // Text tool: an active input box placed at a document point.
+  // `boxed` = true means user dragged a fixed-size box; false = click → auto-width.
+  let textEntry = $state<{ docX: number; docY: number; docW: number; docH: number; boxed: boolean; value: string } | null>(null);
+  let textInputEl = $state<HTMLElement | undefined>();
+
+  // Each committed-but-not-yet-confirmed text block lives here as a PendingFloat.
+  // Multiple can coexist; each has its own ✥✓✕ handle bar on screen.
+  // `origin` is the GPU layer offsetX/offsetY.
+  // `anchor` is the doc-space point that aligns with the textarea top-left.
+  // `topOffset` is the number of transparent rows above first ink in the raster —
+  // origin.y = anchor.y + topOffset so GPU ink aligns with the textarea top edge.
+  interface PendingFloat {
+    id: string;
+    pixels: ImageData;
+    origin: { x: number; y: number };
+    anchor: { x: number; y: number };
+    topOffset: number;
+  }
+  let pendingFloats = $state<PendingFloat[]>([]);
+  let floatSeq = 0; // monotonically increasing ID counter
 
   // Move-tool drag state. Records the screen point where the drag began and the
   // layer being moved; the live offset accumulates into editor.moveOffset*.
@@ -66,10 +81,26 @@
     }
     // Expose the renderer so the command bridge can push pixel updates.
     bridge.attachRenderer(renderer);
+    editor.cancelTextFloatFn  = cancelTextFloat;
+    editor.confirmTextFloatFn = confirmTextFloat;
+    editor.beginTextFn = (x, y, w, h) => {
+      textEntry = { docX: x, docY: y, docW: w || 200, docH: h || 60, boxed: !!(w && h), value: '' };
+      editor.activeTool = 'text';
+      tick().then(() => textInputEl?.focus());
+    };
+    editor.setTextValueFn = (value) => {
+      if (textEntry) textEntry = { ...textEntry, value };
+    };
+    editor.getTextStateFn = () => ({
+      entry: textEntry ? { x: textEntry.docX, y: textEntry.docY, w: textEntry.docW, h: textEntry.docH, value: textEntry.value } : null,
+      hasFloat: pendingFloats.length > 0,
+    });
     startLoop();
     return () => {
       cancelAnimationFrame(animId);
       bridge.attachRenderer(null);
+      editor.cancelTextFloatFn = null;
+      editor.confirmTextFloatFn = null;
       renderer.destroy();
     };
   });
@@ -84,7 +115,7 @@
       // When a selection has been lifted, the offset rides on the floating
       // buffer and the layer (with its hole) stays put; otherwise the whole
       // active layer follows the drag offset.
-      const layerFollows = (id: string) => !float && id === activeId;
+      const layerFollows = (id: string) => !float && pendingFloats.length === 0 && id === activeId;
       const list = editor.doc.layers.map(l => ({
         id: l.id, visible: l.visible,
         opacity: l.opacity, blendMode: 0,
@@ -98,6 +129,16 @@
           id: FLOAT_ID, visible: true, opacity: 1, blendMode: 0,
           offsetX: editor.moveOffsetX, offsetY: editor.moveOffsetY,
         });
+      } else if (pendingFloats.length > 0) {
+        // Draw each pending text float above the active layer.
+        const idx = list.findIndex(l => l.id === activeId);
+        for (let i = pendingFloats.length - 1; i >= 0; i--) {
+          const pf = pendingFloats[i];
+          list.splice(idx + 1, 0, {
+            id: pf.id, visible: true, opacity: 1, blendMode: 0,
+            offsetX: pf.origin.x, offsetY: pf.origin.y,
+          });
+        }
       }
       renderer.render(list, editor.zoom, editor.panX, editor.panY, rect.width, rect.height);
       antsPhase = (antsPhase + 1) % 16;
@@ -229,6 +270,7 @@
       ctx.lineWidth = 1;
       ctx.strokeRect(x + 0.5, y + 0.5, w, h);
     }
+
   }
 
   function screenToDoc(sx: number, sy: number): { x: number; y: number } {
@@ -269,16 +311,41 @@
     editor.zoom = newZoom;
   }
 
-  // Rasterize the open text entry into the active layer, then close it. No-op
-  // if there's no entry or it's empty. Recorded as one undoable edit.
+  // Rasterize the open text entry into a new PendingFloat.
+  // The text is NOT baked into the layer yet; each float has its own ✓✕ handle.
   function commitText() {
     const entry = textEntry;
     if (!entry) return;
+    const value = entry.value.trim();
+    if (!value) { textEntry = null; return; }
+
+    // Measure where the first character's ink actually starts on screen,
+    // then back-project to doc space. This is the ground truth — no guessing
+    // about line-height, half-leading, or browser internals.
+    let inkDocY = entry.docY;
+    const el = textInputEl;
+    if (el) {
+      const containerRect = containerEl.getBoundingClientRect();
+      // Put a Range around the first character and read its top edge.
+      const range = document.createRange();
+      const textNode = el.firstChild;
+      if (textNode && textNode.nodeType === Node.TEXT_NODE) {
+        range.setStart(textNode, 0);
+        range.setEnd(textNode, 1);
+        const rr = range.getBoundingClientRect();
+        if (rr.height > 0) {
+          // rr.top is the screen-Y of the top of the first character's line box.
+          const screenY = rr.top - containerRect.top;
+          // Convert back to doc space using the inverse of docToScreen.
+          const viewCY = editor.viewportH / 2;
+          const docCY  = editor.doc.height / 2;
+          inkDocY = (screenY - viewCY - editor.panY) / editor.zoom + docCY;
+        }
+      }
+    }
+
     textEntry = null;
-    const value = entry.value;
-    if (!value) return;
-    const layer = editor.activeLayer;
-    if (!layer?.pixels || layer.locked) return;
+
     const raster = rasterizeText({
       text: value,
       font: editor.textFont,
@@ -286,25 +353,154 @@
       color: hexToRgb(editor.foregroundColor),
     });
     if (!raster) return;
+
+    const docW = editor.doc.width, docH = editor.doc.height;
+    const buf = new ImageData(docW, docH);
+    blitText(buf, docW, docH, raster, 0, 0);
+    const id = `__text_float_${floatSeq++}__`;
+    const anchor = { x: entry.docX, y: entry.docY };
+    // origin: GPU renders buf starting at origin. First ink row is at topOffset
+    // inside buf, so origin.y = inkDocY - topOffset places ink at inkDocY.
+    const origin = {
+      x: entry.docX,
+      y: inkDocY,
+    };
+
+    pendingFloats = [...pendingFloats, { id, pixels: buf, origin, anchor, topOffset: raster.topOffset }];
+    editor.hasTextFloat = pendingFloats.length > 0;
+    renderer.updateLayerTexture(id, buf);
+  }
+
+  // Bake a single pending float into the active layer.
+  function confirmFloat(pf: PendingFloat) {
+    const layer = editor.activeLayer;
+    if (!layer?.pixels || layer.locked) {
+      cancelFloat(pf);
+      return;
+    }
+    const { origin, pixels } = pf;
+    pendingFloats = pendingFloats.filter(f => f.id !== pf.id);
+    editor.hasTextFloat = pendingFloats.length > 0;
+    renderer.removeLayerTexture(pf.id);
     editor.recordPixelEdit('文字', () => {
-      const dirty = blitText(
-        layer.pixels!, editor.doc.width, editor.doc.height,
-        raster, entry.docX, entry.docY,
-      );
-      if (dirty) renderer.updateLayerTexture(layer.id, layer.pixels!);
+      pasteFloat(layer.pixels!, editor.doc.width, editor.doc.height, pixels, origin.x, origin.y);
+      renderer.updateLayerTexture(layer.id, layer.pixels!);
     }, layer);
+  }
+
+  // Discard a single pending float without baking.
+  function cancelFloat(pf: PendingFloat) {
+    pendingFloats = pendingFloats.filter(f => f.id !== pf.id);
+    editor.hasTextFloat = pendingFloats.length > 0;
+    renderer.removeLayerTexture(pf.id);
+  }
+
+  // Confirm all pending floats at once (used by App.svelte Enter shortcut).
+  function confirmTextFloat() {
+    for (const pf of [...pendingFloats]) confirmFloat(pf);
+  }
+
+  // Cancel all pending floats at once (Esc shortcut).
+  function cancelTextFloat() {
+    for (const pf of [...pendingFloats]) cancelFloat(pf);
   }
 
   function cancelText() { textEntry = null; }
 
+  // Measure and resize the textarea synchronously so the browser never gets a
+  // chance to auto-scroll before the new size is applied.
+  // Called from oninput (every keystroke/paste) and whenever font/zoom changes.
+  function resizeTextarea() {
+    const el = textInputEl;
+    if (!el || !textEntry) return;
+    const zoom     = editor.zoom;
+    const font     = editor.textFont;
+    const size     = editor.textSize;
+    const fontSpec = `${size * zoom}px '${font}'`;
+    const ctx      = new OffscreenCanvas(1, 1).getContext('2d')!;
+    ctx.font       = fontSpec;
+    // contenteditable div: read innerText. Normalize line endings.
+    const text     = el.innerText.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+    const lines    = text === '' ? [''] : text.split('\n');
+    const m        = ctx.measureText('Ag|');
+    const lineH    = (m.actualBoundingBoxAscent + m.actualBoundingBoxDescent) * 1.25;
+    const maxLineW = lines.reduce((w, l) => Math.max(w, ctx.measureText(l).width), 0);
+    const totalH   = lines.length * lineH;
+    el.style.width  = Math.ceil(maxLineW) + 8 + 'px';
+    el.style.height = Math.ceil(totalH)   + 4 + 'px';
+  }
+
+  // Re-run resize when font or zoom changes (value changes are handled by oninput).
+  $effect(() => {
+    if (!textEntry || !textInputEl) return;
+    void editor.textFont;
+    void editor.textSize;
+    void editor.zoom;
+    resizeTextarea();
+  });
+  let handleDrag: { startX: number; startY: number; originX: number; originY: number; floatId: string | null } | null = null;
+
+  function onHandlePointerDown(e: PointerEvent, floatId: string | null = null) {
+    e.stopPropagation();
+    e.preventDefault();
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    let originX: number, originY: number;
+    if (floatId) {
+      const pf = pendingFloats.find(f => f.id === floatId);
+      originX = pf?.origin.x ?? 0;
+      originY = pf?.origin.y ?? 0;
+    } else {
+      originX = textEntry?.docX ?? 0;
+      originY = textEntry?.docY ?? 0;
+    }
+    handleDrag = { startX: e.clientX, startY: e.clientY, originX, originY, floatId };
+  }
+
+  function onHandlePointerMove(e: PointerEvent) {
+    if (!handleDrag) return;
+    const dx = (e.clientX - handleDrag.startX) / editor.zoom;
+    const dy = (e.clientY - handleDrag.startY) / editor.zoom;
+    if (handleDrag.floatId) {
+      const id = handleDrag.floatId;
+      pendingFloats = pendingFloats.map(f => {
+        if (f.id !== id) return f;
+        const newOriginX = handleDrag!.originX + dx;
+        const newOriginY = handleDrag!.originY + dy;
+        return {
+          ...f,
+          origin: { x: newOriginX, y: newOriginY },
+          anchor: { x: newOriginX, y: newOriginY },
+        };
+      });
+    } else if (textEntry) {
+      textEntry = {
+        ...textEntry,
+        docX: handleDrag.originX + dx,
+        docY: handleDrag.originY + dy,
+      };
+    }
+  }
+
+  function onHandlePointerUp(e: PointerEvent) {
+    handleDrag = null;
+  }
+
   function onTextKeydown(e: KeyboardEvent) {
-    // Enter commits; Shift+Enter inserts a newline; Escape cancels.
-    if (e.key === 'Enter' && !e.shiftKey) {
-      e.preventDefault();
-      commitText();
-    } else if (e.key === 'Escape') {
+    if (e.key === 'Escape') {
       e.preventDefault();
       cancelText();
+      return;
+    }
+    if (e.key === 'Enter') {
+      const shouldCommit = textEntry?.boxed ? e.shiftKey : !e.shiftKey;
+      if (shouldCommit) {
+        e.preventDefault();
+        commitText();
+      } else {
+        // Insert a plain newline into the contenteditable div.
+        e.preventDefault();
+        document.execCommand('insertText', false, '\n');
+      }
     }
   }
 
@@ -334,9 +530,9 @@
     }
 
     if (e.button === 0 && editor.activeTool === 'move') {
+      canvasEl.setPointerCapture(e.pointerId);
       const layer = editor.activeLayer;
       if (!layer || !layer.pixels || layer.locked) return;
-      canvasEl.setPointerCapture(e.pointerId);
       // Snapshot before the move; committed on pointer-up after the paste-back.
       editToken = editor.beginPixelEdit(layer);
       moving = {
@@ -347,6 +543,12 @@
       lifted = false;
       editor.moveOffsetX = 0;
       editor.moveOffsetY = 0;
+      return;
+    }
+
+    if (e.button === 0 && editor.activeTool === 'text') {
+      // Capture the pointer so the subsequent pointerup also lands here (not on body).
+      canvasEl.setPointerCapture(e.pointerId);
       return;
     }
 
@@ -368,15 +570,6 @@
       canvasEl.setPointerCapture(e.pointerId);
       const p = screenToDoc(sx, sy);
       crop = { x0: p.x, y0: p.y, x1: p.x, y1: p.y };
-      return;
-    }
-
-    if (e.button === 0 && editor.activeTool === 'text') {
-      // Commit any open entry first, then open a fresh input at the click point.
-      commitText();
-      const p = screenToDoc(sx, sy);
-      textEntry = { docX: p.x, docY: p.y, value: '' };
-      queueMicrotask(() => textInputEl?.focus());
       return;
     }
 
@@ -501,6 +694,7 @@
       return;
     }
 
+
     if (lasso && editor.activeTool === 'lasso') {
       const p = screenToDoc(sx, sy);
       lasso.push(p.x, p.y);
@@ -555,6 +749,17 @@
       editor.commitPixelEdit(editToken, '移动');
       editToken = null;
       canvasEl.releasePointerCapture(e.pointerId);
+      return;
+    }
+
+    if (e.button === 0 && editor.activeTool === 'text') {
+      canvasEl.releasePointerCapture(e.pointerId);
+      // Commit any open entry (becomes a new pending float), then open a new entry.
+      commitText();
+      const rect2 = containerEl.getBoundingClientRect();
+      const p = screenToDoc(e.clientX - rect2.left, e.clientY - rect2.top);
+      textEntry = { docX: p.x, docY: p.y, docW: 0, docH: 0, boxed: false, value: '' };
+      tick().then(() => textInputEl?.focus());
       return;
     }
 
@@ -618,19 +823,64 @@
           onpointerup={handlePointerUp}></canvas>
   <canvas class="overlay" bind:this={overlayEl}></canvas>
 
+  {#each pendingFloats as pf (pf.id)}
+    {@const hp = docToScreen(pf.anchor.x, pf.anchor.y, editor.viewportW, editor.viewportH)}
+    <div class="text-handle-bar" style="left:{hp.x}px; top:{hp.y - 26}px;">
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <div class="text-handle-drag"
+           onpointerdown={(e) => onHandlePointerDown(e, pf.id)}
+           onpointermove={onHandlePointerMove}
+           onpointerup={onHandlePointerUp}>
+        ✥
+      </div>
+      <button class="text-handle-btn confirm" title="确定"
+              onpointerdown={(e) => e.stopPropagation()}
+              onpointerup={(e) => { e.stopPropagation(); confirmFloat(pf); }}>✓</button>
+      <button class="text-handle-btn cancel" title="取消"
+              onpointerdown={(e) => e.stopPropagation()}
+              onpointerup={(e) => { e.stopPropagation(); cancelFloat(pf); }}>✕</button>
+    </div>
+  {/each}
+
+  {#if textEntry}
+    {@const hp = docToScreen(textEntry.docX, textEntry.docY, editor.viewportW, editor.viewportH)}
+    <div class="text-handle-bar" style="left:{hp.x}px; top:{hp.y - 26}px;">
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <div class="text-handle-drag"
+           onpointerdown={(e) => onHandlePointerDown(e, null)}
+           onpointermove={onHandlePointerMove}
+           onpointerup={onHandlePointerUp}>
+        ✥
+      </div>
+      <button class="text-handle-btn confirm" title="确定 (Enter)"
+              onpointerdown={(e) => e.stopPropagation()}
+              onpointerup={(e) => { e.stopPropagation(); commitText(); }}>✓</button>
+      <button class="text-handle-btn cancel" title="取消 (Esc)"
+              onpointerdown={(e) => e.stopPropagation()}
+              onpointerup={(e) => { e.stopPropagation(); cancelText(); }}>✕</button>
+    </div>
+  {/if}
+
   {#if textEntry}
     {@const sp = docToScreen(textEntry.docX, textEntry.docY, editor.viewportW, editor.viewportH)}
-    <textarea
-      bind:this={textInputEl}
+    {@const fontSpec = `${editor.textSize * editor.zoom}px '${editor.textFont}'`}
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div
+      bind:this={textInputEl as any}
       class="text-input"
-      bind:value={textEntry.value}
-      onkeydown={onTextKeydown}
-      onblur={commitText}
+      contenteditable="plaintext-only"
+      role="textbox"
+      aria-multiline="true"
       spellcheck="false"
-      style="left:{sp.x}px; top:{sp.y}px;
-             font: {editor.textSize * editor.zoom}px {editor.textFont};
-             color: {editor.foregroundColor};"
-      placeholder="输入文字…回车确认"></textarea>
+      oninput={(e) => {
+        const el = e.currentTarget as HTMLElement;
+        const v = el.innerText.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+        if (textEntry) textEntry = { ...textEntry, value: v };
+        resizeTextarea();
+      }}
+      onkeydown={onTextKeydown}
+      style="left:{sp.x}px; top:{sp.y}px; font:{fontSpec}; color:{editor.foregroundColor};"
+    ></div>
   {/if}
 </div>
 
@@ -652,22 +902,66 @@
   .overlay {
     pointer-events: none;
   }
-  /* Floating text-entry box, aligned to the click point in document space.
-     Transparent background + no border so the on-screen text reads like it's
-     being typed straight onto the canvas at the target size. */
+  .text-handle-bar {
+    position: absolute;
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    z-index: 10;
+    user-select: none;
+  }
+  .text-handle-drag {
+    background: var(--accent);
+    color: var(--text-active);
+    font-size: 13px;
+    padding: 2px 6px;
+    border-radius: 3px;
+    cursor: move;
+    white-space: nowrap;
+  }
+  .text-handle-btn {
+    width: 20px;
+    height: 20px;
+    border: none;
+    border-radius: 3px;
+    font-size: 12px;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    line-height: 1;
+  }
+  .text-handle-btn.confirm {
+    background: #2e7d32;
+    color: #fff;
+  }
+  .text-handle-btn.confirm:hover { background: #388e3c; }
+  .text-handle-btn.cancel {
+    background: #555;
+    color: #ccc;
+  }
+  .text-handle-btn.cancel:hover { background: #c62828; color: #fff; }
+  /* Floating text-entry box: transparent background + dashed border. */
   .text-input {
     position: absolute;
-    transform: translateY(-0.1em);
-    min-width: 40px;
     background: transparent;
-    border: 1px dashed var(--accent);
+    border: none;
     outline: none;
+    box-shadow: 0 0 0 1px var(--accent);
     padding: 0;
     margin: 0;
-    resize: none;
-    overflow: hidden;
+    box-sizing: content-box;
     white-space: pre;
     line-height: 1.25;
+    /* Offset the CSS half-leading so the first ink row aligns with top:0.
+       half-leading = (line-height - 1) / 2 * font-size = 0.125em */
+    margin-top: -0.125em;
     caret-color: var(--accent);
+    min-width: 4px;
+    min-height: 1em;
+    user-select: text;
+    word-break: keep-all;
+    overflow: visible;
   }
 </style>

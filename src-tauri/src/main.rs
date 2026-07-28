@@ -1,7 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use capix_lib::ai_server::{self, CommandResponse, PendingMap, DEFAULT_PORT};
-use capix_lib::commands::image_io;
+use capix_lib::commands::{fonts, image_io};
 
 /// Called by the frontend to deliver the result of an AI command back to the
 /// HTTP handler that is waiting on it.
@@ -33,6 +33,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             image_io::load_image,
             image_io::save_image,
+            fonts::list_system_fonts,
             ai_command_result,
         ])
         .run(tauri::generate_context!())

@@ -21,6 +21,7 @@ export interface RasterizedText {
   pixels: ImageData; // tightly sized to the text bounds
   width: number;
   height: number;
+  topOffset: number; // rows of transparent pixels above the first ink row
 }
 
 // Line spacing as a multiple of font size (typical default leading).
@@ -31,25 +32,36 @@ const LINE_HEIGHT = 1.25;
  * on '\n'. The result's origin is the top-left of the text block; the caller
  * positions it in the document. Returns null if the text is empty or measures
  * to nothing.
+ *
+ * `topOffset` in the returned object is the number of fully-transparent rows at
+ * the top of the raster — i.e. the gap between y=0 and the first ink pixel.
+ * canvas 2D `textBaseline='top'` still leaves a small ascender gap for most
+ * fonts. The caller should add `topOffset` to `docY` when positioning the GPU
+ * layer offset so ink aligns with the textarea's top edge.
  */
 export function rasterizeText(opts: TextOptions): RasterizedText | null {
   const lines = opts.text.split('\n');
   if (opts.text.length === 0) return null;
 
-  const fontSpec = `${opts.size}px ${opts.font}`;
-  // First pass: measure on a scratch context.
+  const fontSpec = `${opts.size}px '${opts.font}'`;
   const measure = new OffscreenCanvas(1, 1).getContext('2d')!;
   measure.font = fontSpec;
+  measure.textBaseline = 'top';
   let maxW = 0;
   for (const line of lines) {
     const w = measure.measureText(line).width;
     if (w > maxW) maxW = w;
   }
   const lineH = opts.size * LINE_HEIGHT;
-  // Pad by the font size so descenders/overhangs aren't clipped.
-  const pad = Math.ceil(opts.size * 0.3);
-  const width = Math.max(1, Math.ceil(maxW) + pad * 2);
-  const height = Math.max(1, Math.ceil(lineH * lines.length) + pad * 2);
+
+  // CSS line-height:1.25 centers each line in a box of height lineH.
+  // half-leading is the gap above the first line's top edge in that box.
+  // We draw text at y=halfLeading so raster row 0 corresponds to the CSS
+  // line box top, matching what Range.getBoundingClientRect reports.
+  const halfLeading = (lineH - opts.size) / 2;
+  const bottomPad = Math.ceil(opts.size * 0.3);
+  const width  = Math.max(1, Math.ceil(maxW) + 2);
+  const height = Math.max(1, Math.ceil(lineH * lines.length) + bottomPad);
 
   const canvas = new OffscreenCanvas(width, height);
   const ctx = canvas.getContext('2d')!;
@@ -58,11 +70,21 @@ export function rasterizeText(opts: TextOptions): RasterizedText | null {
   const { r, g, b } = opts.color;
   ctx.fillStyle = `rgb(${r}, ${g}, ${b})`;
   for (let i = 0; i < lines.length; i++) {
-    ctx.fillText(lines[i], pad, pad + i * lineH);
+    ctx.fillText(lines[i], 0, halfLeading + i * lineH);
   }
 
   const pixels = ctx.getImageData(0, 0, width, height);
-  return { pixels, width, height };
+
+  // Measure how many fully-transparent rows sit above the first ink pixel.
+  let topOffset = 0;
+  outer: for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      if (pixels.data[(y * width + x) * 4 + 3] > 0) break outer;
+    }
+    topOffset++;
+  }
+
+  return { pixels, width, height, topOffset };
 }
 
 /**

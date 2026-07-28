@@ -528,6 +528,67 @@ def({
   },
 });
 
+def({
+  name: 'text_begin',
+  description: '在指定文档坐标创建文本输入框，切换到文本工具并聚焦。w/h 为 0 则创建单行模式。',
+  params: {
+    x: { type: 'number', description: '左上角 x', required: true },
+    y: { type: 'number', description: '左上角 y', required: true },
+    w: { type: 'number', description: '框宽 px（0=单行）', default: 0 },
+    h: { type: 'number', description: '框高 px（0=单行）', default: 0 },
+  },
+  handler: ({ x, y, w = 0, h = 0 }) => {
+    if (!editor.beginTextFn) throw new Error('text hook not ready');
+    editor.beginTextFn(x, y, w, h);
+    return { x, y, w, h };
+  },
+});
+
+def({
+  name: 'text_set',
+  description: '设置当前文本框的内容（支持 \\n 换行）。需先调用 text_begin。',
+  params: {
+    value: { type: 'string', description: '文本内容', required: true },
+  },
+  handler: ({ value }) => {
+    if (!editor.setTextValueFn) throw new Error('text hook not ready');
+    editor.setTextValueFn(value);
+    return { value };
+  },
+});
+
+def({
+  name: 'text_confirm',
+  description: '确认文本：若在输入阶段则先提交为 float，再落层。若已是 float 则直接落层。',
+  params: {},
+  handler: () => {
+    const fn = editor.confirmTextFloatFn;
+    if (!fn) throw new Error('没有待确认的文本');
+    fn();
+    return { confirmed: true };
+  },
+});
+
+def({
+  name: 'text_cancel',
+  description: '取消当前文本输入或 float，不落层。',
+  params: {},
+  handler: () => {
+    if (editor.cancelTextFloatFn) { editor.cancelTextFloatFn(); return { cancelled: 'float' }; }
+    return { cancelled: 'none' };
+  },
+});
+
+def({
+  name: 'text_state',
+  description: '返回当前文本工具状态：是否有输入框、是否有 float。',
+  params: {},
+  handler: () => {
+    if (!editor.getTextStateFn) return { entry: null, hasFloat: false };
+    return editor.getTextStateFn();
+  },
+});
+
 // ---- File I/O (via Rust) -------------------------------------------------
 
 def({

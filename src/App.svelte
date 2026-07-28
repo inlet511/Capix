@@ -10,11 +10,24 @@
   import Panel from './lib/ui/Panel.svelte';
   import { startAiListener } from './lib/ai-listener';
   import { editor } from './lib/stores/editor.svelte';
+  import { invoke } from '@tauri-apps/api/core';
 
   onMount(() => {
     let unlisten: (() => void) | undefined;
     startAiListener().then(fn => { unlisten = fn; });
     window.addEventListener('keydown', handleKeydown);
+
+    // Load system fonts from Rust backend.
+    invoke<{ label: string; family: string }[]>('list_system_fonts').then(fonts => {
+      if (fonts.length > 0) {
+        editor.systemFonts = fonts;
+        // Default to the first font's family so the initial selection is valid.
+        editor.textFont = fonts[0].family;
+      }
+    }).catch(err => {
+      console.warn('Failed to load system fonts:', err);
+    });
+
     return () => {
       unlisten?.();
       window.removeEventListener('keydown', handleKeydown);
@@ -24,7 +37,19 @@
   function handleKeydown(e: KeyboardEvent) {
     // Don't hijack keys while typing in an input/select.
     const t = e.target as HTMLElement;
-    if (t && (t.tagName === 'INPUT' || t.tagName === 'SELECT' || t.isContentEditable)) return;
+    if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
+
+    if (e.key === 'Escape' && editor.hasTextFloat) {
+      e.preventDefault();
+      editor.cancelTextFloatFn?.();
+      return;
+    }
+
+    if (e.key === 'Enter' && editor.hasTextFloat) {
+      e.preventDefault();
+      editor.confirmTextFloatFn?.();
+      return;
+    }
 
     // Backtick toggles the command console (like a quake-style dev console).
     if (e.key === '`') { e.preventDefault(); editor.toggleConsole(); return; }
@@ -91,6 +116,19 @@
   </Panel>
 {/if}
 
+{#if editor.modal}
+  <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
+  <div class="modal-backdrop" onclick={() => { editor.modal?.onCancel(); editor.closeModal(); }}>
+    <div class="modal-box" onclick={(e) => e.stopPropagation()}>
+      <p>{editor.modal.message}</p>
+      <div class="modal-actions">
+        <button class="btn-confirm" onclick={() => { editor.modal?.onConfirm(); editor.closeModal(); }}>烧入图层</button>
+        <button onclick={() => { editor.modal?.onCancel(); editor.closeModal(); }}>放弃文字</button>
+      </div>
+    </div>
+  </div>
+{/if}
+
 <style>
   .app-layout {
     display: flex;
@@ -109,4 +147,48 @@
     overflow: hidden;
     background: #1a1a1a;
   }
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.55);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 1000;
+  }
+  .modal-box {
+    background: var(--bg-secondary);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 20px 24px;
+    min-width: 280px;
+    max-width: 400px;
+    color: var(--text-primary);
+  }
+  .modal-box p {
+    margin: 0 0 16px;
+    font-size: 14px;
+    line-height: 1.5;
+  }
+  .modal-actions {
+    display: flex;
+    gap: 8px;
+    justify-content: flex-end;
+  }
+  .modal-actions button {
+    padding: 6px 16px;
+    border-radius: 4px;
+    border: 1px solid var(--border);
+    background: var(--bg-tertiary);
+    color: var(--text-primary);
+    font-size: 13px;
+    cursor: pointer;
+  }
+  .modal-actions button:hover { background: var(--bg-primary); }
+  .modal-actions .btn-confirm {
+    background: var(--accent);
+    color: var(--text-active);
+    border-color: var(--accent);
+  }
+  .modal-actions .btn-confirm:hover { opacity: 0.85; }
 </style>

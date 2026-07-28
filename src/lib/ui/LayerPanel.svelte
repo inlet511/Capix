@@ -26,8 +26,6 @@
 </script>
 
 <div class="panel">
-  <div class="panel-header">图层</div>
-
   <div class="layer-props">
     <label>
       不透明度
@@ -66,11 +64,6 @@
 
 <style>
   .panel { display: flex; flex-direction: column; height: 100%; }
-  .panel-header {
-    padding: 8px 12px; font-weight: 600;
-    border-bottom: 1px solid var(--border);
-    background: var(--bg-secondary);
-  }
   .layer-props {
     padding: 8px 12px;
     border-bottom: 1px solid var(--border);
