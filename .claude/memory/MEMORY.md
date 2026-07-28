@@ -3,3 +3,6 @@
 - [项目总览](project-overview.md) — Capix 目标、技术栈、开发阶段与当前进度
 - [AI 控制接口架构](ai-control-api.md) — 本地 HTTP 服务 + 统一命令注册表，第三方/AI 可调
 - [不用热重载，改完重启验证](no-hmr-use-rebuild.md) — Capix 开发验证流程，避免 HMR 状态错乱
+- [构建的两个坑](build-gotchas.md) — pnpm 需 CI=true、Tauri 目录改名后清 build 缓存
+- [工具接线三处](tool-wiring.md) — 工具从图标到可用要接命令/画布输入/选项栏，哪些工具还没接
+- [撤销/重做机制](undo-history.md) — 所有像素编辑统一走差异区域快照，画笔/填充/油漆桶/移动都可撤销

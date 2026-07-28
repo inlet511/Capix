@@ -6,6 +6,14 @@ export interface StrokeOptions {
   size: number;      // brush diameter in px
   hardness: number;  // 0-100
   color: RGB;        // brush color (sRGB bytes)
+  // Optional selection mask (length width*height, 0..255). When present, each
+  // painted pixel's coverage is scaled by mask[i]/255, so paint is confined to
+  // the selection and fades smoothly across feathered edges.
+  mask?: Uint8Array | null;
+  // When true the stroke erases (reduces alpha toward transparent) instead of
+  // painting color. Reuses all the same dab/coverage/spacing machinery so the
+  // eraser has identical anti-aliasing and softness to the brush.
+  erase?: boolean;
 }
 
 export interface DirtyRect { minX: number; minY: number; maxX: number; maxY: number }
@@ -123,6 +131,8 @@ export class StrokeSession {
     const data = this.pixels.data;
     const base = this.snapshot;
     const buf = this.strokeBuf;
+    const mask = this.opts.mask;
+    const erase = this.opts.erase;
     const w = this.width;
     const { r: cr, g: cg, b: cb } = this.opts.color;
     const lcr = SRGB_TO_LINEAR[cr];
@@ -133,7 +143,9 @@ export class StrokeSession {
     for (let py = d.minY; py <= d.maxY; py++) {
       for (let px = d.minX; px <= d.maxX; px++) {
         const i = py * w + px;
-        const cov = buf[i];
+        // Scale brush coverage by the selection mask so paint stays inside the
+        // selection and fades across feathered edges. No mask = full coverage.
+        const cov = mask ? (buf[i] * mask[i]) / 255 : buf[i];
         const p = i * 4;
         if (cov === 0) {
           data[p] = base[p];
@@ -143,6 +155,14 @@ export class StrokeSession {
           continue;
         }
         const sa = cov / 255;
+        if (erase) {
+          // Erase: keep the snapshot's color, reduce its alpha by the coverage.
+          data[p] = base[p];
+          data[p + 1] = base[p + 1];
+          data[p + 2] = base[p + 2];
+          data[p + 3] = Math.round(base[p + 3] * (1 - sa));
+          continue;
+        }
         const ba = base[p + 3] / 255;
         const outA = sa + ba * (1 - sa);
         if (outA <= 0) {

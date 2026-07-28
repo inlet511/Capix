@@ -5,3 +5,7 @@ export type { Command } from './history';
 export { SRGB_TO_LINEAR, linearToSrgbByte } from './color';
 export { StrokeSession, hexToRgb } from './stroke';
 export type { RGB, StrokeOptions, DirtyRect } from './stroke';
+export { bucketFill, solidFill } from './fill';
+export { shiftPixels, liftSelection, pasteFloat, moveSelectedPixels, cropPixels } from './transform';
+export { rasterizeText, blitText } from './text';
+export type { TextOptions, RasterizedText } from './text';

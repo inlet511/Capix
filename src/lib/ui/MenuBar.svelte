@@ -30,6 +30,8 @@
       { label: '放大', run: () => editor.setZoom(editor.zoom * 1.25) },
       { label: '缩小', run: () => editor.setZoom(editor.zoom * 0.8) },
       { label: '实际像素', run: () => editor.resetView() },
+      { label: editor.consoleOpen ? '隐藏命令控制台 (`)' : '命令控制台 (`)',
+        run: () => editor.toggleConsole() },
     ]),
   ]);
 

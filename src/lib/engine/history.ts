@@ -13,6 +13,14 @@ export class HistoryManager {
 
   execute(cmd: Command, doc: Document) {
     cmd.execute(doc);
+    this.push(cmd);
+  }
+
+  // Record a command whose effect has ALREADY been applied to the document
+  // (e.g. a pixel edit captured after the fact). Unlike execute(), this does
+  // not call cmd.execute() — it just pushes onto the undo stack and clears the
+  // redo stack. This is the entry point for the after-the-fact snapshot model.
+  push(cmd: Command) {
     this.undoStack.push(cmd);
     this.redoStack = [];
     if (this.undoStack.length > this.maxHistory) {

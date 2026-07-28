@@ -23,6 +23,15 @@ class Bridge {
     this.renderer?.updateLayerTexture(layerId, pixels);
   }
 
+  // Re-upload only a sub-region of a layer texture (used by undo/redo to push
+  // just the changed rectangle back to the GPU).
+  uploadLayerRegion(
+    layerId: string, pixels: ImageData,
+    x: number, y: number, width: number, height: number,
+  ) {
+    this.renderer?.updateLayerTextureRegion(layerId, pixels, x, y, width, height);
+  }
+
   removeLayer(layerId: string) {
     this.renderer?.removeLayerTexture(layerId);
   }

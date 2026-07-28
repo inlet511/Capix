@@ -2,6 +2,10 @@ import { editor } from '../stores/editor.svelte';
 import { bridge } from '../bridge';
 import { createLayer } from './document';
 import { StrokeSession, hexToRgb } from './stroke';
+import { bucketFill, solidFill } from './fill';
+import { shiftPixels, moveSelectedPixels } from './transform';
+import { rasterizeText, blitText } from './text';
+import { rasterizeRect, rasterizeEllipse, rasterizePolygon, magicWandSelect } from './selection';
 import { openImageAsLayer, exportImage } from '../file-service';
 
 /**
@@ -70,6 +74,9 @@ def({
     backgroundColor: editor.backgroundColor,
     brushSize: editor.brushSize,
     brushHardness: editor.brushHardness,
+    hasSelection: editor.hasSelection,
+    marqueeShape: editor.marqueeShape,
+    marqueeFeather: editor.marqueeFeather,
     zoom: editor.zoom,
     layers: editor.doc.layers.map(l => ({
       id: l.id, name: l.name, visible: l.visible,
@@ -105,6 +112,27 @@ def({
 });
 
 def({
+  name: 'pick_color',
+  description: '吸管：读取激活图层在 (x, y) 处的像素颜色并设为前景色。返回拾取到的颜色。',
+  params: {
+    x: { type: 'number', description: '文档坐标 x', required: true },
+    y: { type: 'number', description: '文档坐标 y', required: true },
+  },
+  handler: ({ x, y }) => {
+    const layer = requireActiveLayer();
+    const ix = Math.floor(x), iy = Math.floor(y);
+    if (ix < 0 || iy < 0 || ix >= editor.doc.width || iy >= editor.doc.height)
+      throw new Error('坐标超出画布范围');
+    const d = layer.pixels!.data;
+    const p = (iy * editor.doc.width + ix) * 4;
+    const hex = '#' + [d[p], d[p + 1], d[p + 2]]
+      .map(v => v.toString(16).padStart(2, '0')).join('');
+    editor.foregroundColor = hex;
+    return { color: hex, alpha: d[p + 3] };
+  },
+});
+
+def({
   name: 'set_brush',
   description: '设置画笔直径和硬度。',
   params: {
@@ -122,29 +150,66 @@ def({
 
 def({
   name: 'brush_stroke',
-  description: '在激活图层上绘制一条画笔笔迹，沿给定点序列连成线。使用当前前景色，除非传入 color。',
+  description: '在激活图层上绘制一条画笔笔迹，沿给定点序列连成线。使用当前前景色，除非传入 color。erase=true 时改为擦除（降低不透明度）。',
   params: {
     points: { type: 'object', description: '文档坐标点数组 [{x,y}, ...]', required: true },
     size: { type: 'number', description: '直径 px，默认用当前画笔' },
     hardness: { type: 'number', description: '硬度 0-100，默认用当前画笔' },
     color: { type: 'string', description: '十六进制颜色，默认前景色' },
+    erase: { type: 'boolean', description: '是否擦除模式，默认 false' },
   },
-  handler: ({ points, size, hardness, color }) => {
+  handler: ({ points, size, hardness, color, erase = false }) => {
     const layer = requireActiveLayer();
     if (!Array.isArray(points) || points.length === 0)
       throw new Error('points 必须是非空数组');
-    const stroke = new StrokeSession(
-      layer.pixels!, editor.doc.width, editor.doc.height,
-      {
-        size: size ?? editor.brushSize,
-        hardness: hardness ?? editor.brushHardness,
-        color: hexToRgb(color ?? editor.foregroundColor),
-      },
-    );
-    stroke.begin(points[0].x, points[0].y);
-    for (let i = 1; i < points.length; i++) stroke.to(points[i].x, points[i].y);
-    bridge.uploadLayer(layer.id, layer.pixels!);
-    return { drawn: points.length };
+    editor.recordPixelEdit(erase ? '橡皮擦' : '画笔', () => {
+      const stroke = new StrokeSession(
+        layer.pixels!, editor.doc.width, editor.doc.height,
+        {
+          size: size ?? editor.brushSize,
+          hardness: hardness ?? editor.brushHardness,
+          color: hexToRgb(color ?? editor.foregroundColor),
+          mask: editor.selectionData,
+          erase: !!erase,
+        },
+      );
+      stroke.begin(points[0].x, points[0].y);
+      for (let i = 1; i < points.length; i++) stroke.to(points[i].x, points[i].y);
+      bridge.uploadLayer(layer.id, layer.pixels!);
+    }, layer);
+    return { drawn: points.length, erase: !!erase };
+  },
+});
+
+def({
+  name: 'draw_text',
+  description: '在激活图层的 (x, y) 处栅格化绘制文字（左上角对齐）。文字变成普通像素，之后可移动/擦除但不能再编辑文字内容。默认前景色、当前字体与字号。支持 \\n 换行。',
+  params: {
+    x: { type: 'number', description: '文字块左上角 x', required: true },
+    y: { type: 'number', description: '文字块左上角 y', required: true },
+    text: { type: 'string', description: '文字内容（可含换行）', required: true },
+    size: { type: 'number', description: '字号 px，默认当前字号' },
+    font: { type: 'string', description: 'CSS 字体族，默认当前字体' },
+    color: { type: 'string', description: '十六进制颜色，默认前景色' },
+  },
+  handler: ({ x, y, text, size, font, color }) => {
+    const layer = requireActiveLayer();
+    if (typeof text !== 'string' || text.length === 0)
+      throw new Error('text 不能为空');
+    const raster = rasterizeText({
+      text,
+      font: font ?? editor.textFont,
+      size: size ?? editor.textSize,
+      color: hexToRgb(color ?? editor.foregroundColor),
+    });
+    if (!raster) return { drawn: false };
+    let dirty: ReturnType<typeof blitText> = null;
+    editor.recordPixelEdit('文字', () => {
+      dirty = blitText(layer.pixels!, editor.doc.width, editor.doc.height, raster, x, y);
+      if (dirty) bridge.uploadLayer(layer.id, layer.pixels!);
+    }, layer);
+    if (!dirty) return { drawn: false };
+    return { drawn: true, width: raster.width, height: raster.height };
   },
 });
 
@@ -157,13 +222,205 @@ def({
   },
   handler: ({ color, alpha = 255 }) => {
     const layer = requireActiveLayer();
-    const { r, g, b } = hexToRgb(color);
-    const data = layer.pixels!.data;
-    for (let i = 0; i < data.length; i += 4) {
-      data[i] = r; data[i + 1] = g; data[i + 2] = b; data[i + 3] = alpha;
-    }
-    bridge.uploadLayer(layer.id, layer.pixels!);
+    editor.recordPixelEdit('填充', () => {
+      // Fills the whole layer, or just the selection when one is active.
+      solidFill(
+        layer.pixels!, editor.doc.width, editor.doc.height,
+        hexToRgb(color), Math.max(0, Math.min(255, alpha)), editor.selectionData,
+      );
+      bridge.uploadLayer(layer.id, layer.pixels!);
+    }, layer);
     return { filled: layer.id };
+  },
+});
+
+def({
+  name: 'bucket_fill',
+  description: '油漆桶。mode=similar（默认）从指定点向外填充颜色相近的连通区域（受容差控制）；mode=fill 直接填满整个选区（无选区则填满整层），不管原有内容。两种模式都限制在选区内。',
+  params: {
+    x: { type: 'number', description: '起始点文档坐标 x（similar 模式必需）' },
+    y: { type: 'number', description: '起始点文档坐标 y（similar 模式必需）' },
+    color: { type: 'string', description: '十六进制填充色，默认前景色' },
+    tolerance: { type: 'number', description: '颜色容差 0-255，默认 32（仅 similar 模式）' },
+    mode: { type: 'string', description: '填充模式', enum: ['similar', 'fill'], default: 'similar' },
+  },
+  handler: ({ x, y, color, tolerance = 32, mode = 'similar' }) => {
+    const layer = requireActiveLayer();
+    const rgb = hexToRgb(color ?? editor.foregroundColor);
+    let dirty: ReturnType<typeof solidFill> = null;
+    editor.recordPixelEdit(mode === 'fill' ? '填充' : '油漆桶', () => {
+      if (mode === 'fill') {
+        dirty = solidFill(
+          layer.pixels!, editor.doc.width, editor.doc.height,
+          rgb, 255, editor.selectionData,
+        );
+      } else {
+        if (typeof x !== 'number' || typeof y !== 'number')
+          throw new Error('similar 模式需要 x, y 起始点');
+        dirty = bucketFill(
+          layer.pixels!, editor.doc.width, editor.doc.height,
+          x, y, rgb, Math.max(0, Math.min(255, tolerance)),
+          editor.selectionData,
+        );
+      }
+      if (dirty) bridge.uploadLayer(layer.id, layer.pixels!);
+    }, layer);
+    if (!dirty) return { filled: false };
+    return { filled: true, dirty };
+  },
+});
+
+def({
+  name: 'move_layer',
+  description: '平移像素 (dx, dy) 个文档像素。若当前有选区，只移动图层中选区内的部分（像 PS：选区内像素浮起移动，选区随之移动），否则移动整层。移出画布的像素被裁掉。',
+  params: {
+    dx: { type: 'number', description: '水平位移 px（正右负左）', required: true },
+    dy: { type: 'number', description: '垂直位移 px（正下负上）', required: true },
+    id: { type: 'string', description: '图层 id，默认激活图层' },
+  },
+  handler: ({ dx, dy, id }) => {
+    const layer = editor.doc.layers.find(l => l.id === (id ?? editor.doc.activeLayerId));
+    if (!layer) throw new Error('找不到图层');
+    if (!layer.pixels) throw new Error('图层没有像素缓冲');
+    if (layer.locked) throw new Error('图层已锁定');
+    const mask = editor.selectionData;
+    let dirty: { minX: number; minY: number; maxX: number; maxY: number } | null = null;
+    editor.recordPixelEdit('移动', () => {
+      if (mask) {
+        dirty = moveSelectedPixels(layer.pixels!, editor.doc.width, editor.doc.height, mask, dx, dy);
+      } else {
+        dirty = shiftPixels(layer.pixels!, editor.doc.width, editor.doc.height, dx, dy);
+      }
+      if (dirty) bridge.uploadLayer(layer.id, layer.pixels!);
+    }, layer);
+    if (mask && dirty) editor.shiftSelection(dx, dy);
+    if (!dirty) return { moved: false };
+    return { moved: true, dx: Math.round(dx), dy: Math.round(dy), selection: !!mask };
+  },
+});
+
+// ---- Selection -----------------------------------------------------------
+
+def({
+  name: 'select_rect',
+  description: '创建一个矩形选区（文档坐标）。后续绘制/填充只作用于选区内。',
+  params: {
+    x: { type: 'number', description: '左上角 x', required: true },
+    y: { type: 'number', description: '左上角 y', required: true },
+    width: { type: 'number', description: '宽度 px', required: true },
+    height: { type: 'number', description: '高度 px', required: true },
+    feather: { type: 'number', description: '羽化半径 px，默认 0' },
+  },
+  handler: ({ x, y, width, height, feather = 0 }) => {
+    const mask = rasterizeRect(
+      editor.doc.width, editor.doc.height,
+      x, y, x + width, y + height, feather,
+    );
+    editor.setSelection(mask);
+    return { hasSelection: editor.hasSelection };
+  },
+});
+
+def({
+  name: 'select_ellipse',
+  description: '创建一个椭圆选区，内切于给定包围盒（文档坐标）。',
+  params: {
+    x: { type: 'number', description: '包围盒左上角 x', required: true },
+    y: { type: 'number', description: '包围盒左上角 y', required: true },
+    width: { type: 'number', description: '包围盒宽度 px', required: true },
+    height: { type: 'number', description: '包围盒高度 px', required: true },
+    feather: { type: 'number', description: '羽化半径 px，默认 0' },
+  },
+  handler: ({ x, y, width, height, feather = 0 }) => {
+    const mask = rasterizeEllipse(
+      editor.doc.width, editor.doc.height,
+      x, y, x + width, y + height, feather,
+    );
+    editor.setSelection(mask);
+    return { hasSelection: editor.hasSelection };
+  },
+});
+
+def({
+  name: 'select_all',
+  description: '全选整个文档。',
+  params: {},
+  handler: () => { editor.selectAll(); return { hasSelection: true }; },
+});
+
+def({
+  name: 'deselect',
+  description: '取消选区。',
+  params: {},
+  handler: () => { editor.clearSelection(); return { hasSelection: false }; },
+});
+
+def({
+  name: 'invert_selection',
+  description: '反选。若当前无选区则等同于全选。',
+  params: {},
+  handler: () => { editor.invertSelection(); return { hasSelection: editor.hasSelection }; },
+});
+
+def({
+  name: 'select_lasso',
+  description: '套索：按给定点序列围出一个多边形选区（自动闭合首尾）。',
+  params: {
+    points: { type: 'object', description: '文档坐标点数组 [{x,y}, ...]，至少 3 个点', required: true },
+  },
+  handler: ({ points }) => {
+    if (!Array.isArray(points) || points.length < 3)
+      throw new Error('points 至少需要 3 个点');
+    // Flatten [{x,y}, ...] to [x0,y0, x1,y1, ...] for rasterizePolygon.
+    const flat: number[] = [];
+    for (const p of points) { flat.push(p.x, p.y); }
+    const mask = rasterizePolygon(editor.doc.width, editor.doc.height, flat);
+    editor.setSelection(mask);
+    return { hasSelection: editor.hasSelection };
+  },
+});
+
+def({
+  name: 'select_wand',
+  description: '魔棒：从指定点向外选中颜色相近的连通区域（受容差控制）。',
+  params: {
+    x: { type: 'number', description: '起始点文档坐标 x', required: true },
+    y: { type: 'number', description: '起始点文档坐标 y', required: true },
+    tolerance: { type: 'number', description: '颜色容差 0-255，默认 32' },
+    contiguous: { type: 'boolean', description: '是否只选连通区域，默认 true；false 则选全图内颜色相近的所有像素' },
+  },
+  handler: ({ x, y, tolerance = 32, contiguous = true }) => {
+    const layer = requireActiveLayer();
+    const mask = magicWandSelect(
+      layer.pixels!.data, editor.doc.width, editor.doc.height,
+      x, y, Math.max(0, Math.min(255, tolerance)), !!contiguous,
+    );
+    editor.setSelection(mask);
+    return { hasSelection: editor.hasSelection };
+  },
+});
+
+// ---- History -------------------------------------------------------------
+
+def({
+  name: 'undo',
+  description: '撤销上一步像素编辑（画笔/填充/油漆桶/移动）。',
+  params: {},
+  handler: () => {
+    const ok = editor.history.canUndo;
+    editor.undo();
+    return { undone: ok, canUndo: editor.history.canUndo, canRedo: editor.history.canRedo };
+  },
+});
+
+def({
+  name: 'redo',
+  description: '重做上一步被撤销的编辑。',
+  params: {},
+  handler: () => {
+    const ok = editor.history.canRedo;
+    editor.redo();
+    return { redone: ok, canUndo: editor.history.canUndo, canRedo: editor.history.canRedo };
   },
 });
 
@@ -256,6 +513,21 @@ def({
   },
 });
 
+def({
+  name: 'crop',
+  description: '将整个文档裁剪到给定矩形（文档坐标）。所有图层随之裁剪，文档尺寸变为矩形大小。此操作不可撤销，会清除当前选区。',
+  params: {
+    x: { type: 'number', description: '裁剪矩形左上角 x', required: true },
+    y: { type: 'number', description: '裁剪矩形左上角 y', required: true },
+    width: { type: 'number', description: '裁剪宽度 px', required: true },
+    height: { type: 'number', description: '裁剪高度 px', required: true },
+  },
+  handler: ({ x, y, width, height }) => {
+    if (width < 1 || height < 1) throw new Error('裁剪尺寸必须为正');
+    return editor.cropDocument(x, y, width, height);
+  },
+});
+
 // ---- File I/O (via Rust) -------------------------------------------------
 
 def({
@@ -303,4 +575,21 @@ export async function runCommand(name: string, args: Record<string, any> = {}): 
 
 export function listCommandNames(): string[] {
   return [...registry.keys()];
+}
+
+// The full command catalog (name + description + param schema) for the UI's
+// command reference page and console autocompletion. Same data the AI gets
+// from the `list_commands` command.
+export interface CommandInfo {
+  name: string;
+  description: string;
+  params: Record<string, CommandParam>;
+}
+
+export function getCommands(): CommandInfo[] {
+  return [...registry.values()].map(c => ({
+    name: c.name,
+    description: c.description,
+    params: c.params,
+  }));
 }

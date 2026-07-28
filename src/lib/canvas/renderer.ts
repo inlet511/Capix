@@ -10,16 +10,17 @@ layout(location = 0) in vec2 a_pos;   // -1..1 clip-ish local quad
 layout(location = 1) in vec2 a_uv;    // 0..1 texture coords
 
 uniform float u_zoom;
-uniform vec2 u_pan;       // pan offset in pixels
-uniform vec2 u_viewSize;  // viewport size in pixels
-uniform vec2 u_docSize;   // document size in pixels
+uniform vec2 u_pan;         // pan offset in pixels
+uniform vec2 u_viewSize;    // viewport size in pixels
+uniform vec2 u_docSize;     // document size in pixels
+uniform vec2 u_layerOffset; // per-layer move offset in doc pixels
 
 out vec2 v_uv;
 
 void main() {
   // a_pos is -1..1; convert to 0..1 then scale to document pixel size
   vec2 unit = a_pos * 0.5 + 0.5;         // 0..1
-  vec2 docPx = unit * u_docSize;          // 0..docSize in doc pixels
+  vec2 docPx = unit * u_docSize + u_layerOffset; // 0..docSize + drag offset
   // Center document in viewport, apply zoom + pan
   vec2 viewCenter = u_viewSize * 0.5;
   vec2 docCenter = u_docSize * 0.5;
@@ -43,9 +44,24 @@ void main() {
   fragColor = vec4(c.rgb, c.a * u_opacity);
 }`;
 
+// Checkerboard shader: fills the document rect with a fixed-size screen-space
+// checker so transparent areas of the artwork read as "empty" (like PS) and the
+// document bounds stand out from the darker pasteboard. Screen-space (using
+// gl_FragCoord) keeps the checker squares a constant size regardless of zoom.
+const CHECKER_FRAG_SRC = `#version 300 es
+precision highp float;
+out vec4 fragColor;
+void main() {
+  vec2 cell = floor(gl_FragCoord.xy / 8.0);
+  float c = mod(cell.x + cell.y, 2.0);
+  vec3 col = mix(vec3(0.26), vec3(0.32), c); // two greys
+  fragColor = vec4(col, 1.0);
+}`;
+
 export class Renderer {
   private gl: WebGL2RenderingContext;
   private program: WebGLProgram;
+  private checkerProgram: WebGLProgram;
   private quadVAO: WebGLVertexArrayObject;
   private layerTextures = new Map<string, WebGLTexture>();
   private framebuffer: WebGLFramebuffer;
@@ -62,6 +78,7 @@ export class Renderer {
     if (!gl) throw new Error('WebGL2 not supported');
     this.gl = gl;
     this.program = this.createProgram();
+    this.checkerProgram = this.createProgram(CHECKER_FRAG_SRC);
     this.quadVAO = this.createQuad();
     this.framebuffer = gl.createFramebuffer()!;
     this.compositeTexture = gl.createTexture()!;
@@ -130,7 +147,8 @@ export class Renderer {
     }
   }
 
-  render(layers: { id: string; visible: boolean; opacity: number; blendMode: number }[],
+  render(layers: { id: string; visible: boolean; opacity: number; blendMode: number;
+                   offsetX?: number; offsetY?: number }[],
          zoom: number, panX: number, panY: number,
          viewWidth: number, viewHeight: number) {
     const gl = this.gl;
@@ -141,11 +159,24 @@ export class Renderer {
       gl.viewport(0, 0, viewWidth, viewHeight);
     }
 
+    // Pasteboard colour (area outside the document).
     gl.clearColor(0.12, 0.12, 0.12, 1.0);
     gl.clear(gl.COLOR_BUFFER_BIT);
 
-    gl.useProgram(this.program);
     gl.bindVertexArray(this.quadVAO);
+
+    // Pass 1: checkerboard filling the document rect, so transparent artwork
+    // reads as empty and the document bounds are visible against the pasteboard.
+    gl.useProgram(this.checkerProgram);
+    gl.uniform1f(gl.getUniformLocation(this.checkerProgram, 'u_zoom'), zoom);
+    gl.uniform2f(gl.getUniformLocation(this.checkerProgram, 'u_pan'), panX, panY);
+    gl.uniform2f(gl.getUniformLocation(this.checkerProgram, 'u_viewSize'), viewWidth, viewHeight);
+    gl.uniform2f(gl.getUniformLocation(this.checkerProgram, 'u_docSize'), this.width, this.height);
+    gl.uniform2f(gl.getUniformLocation(this.checkerProgram, 'u_layerOffset'), 0, 0);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+    // Pass 2: composite the layers.
+    gl.useProgram(this.program);
 
     // Set view transform uniforms
     const uZoom = gl.getUniformLocation(this.program, 'u_zoom');
@@ -153,6 +184,7 @@ export class Renderer {
     const uViewSize = gl.getUniformLocation(this.program, 'u_viewSize');
     const uDocSize = gl.getUniformLocation(this.program, 'u_docSize');
     const uOpacity = gl.getUniformLocation(this.program, 'u_opacity');
+    const uLayerOffset = gl.getUniformLocation(this.program, 'u_layerOffset');
 
     gl.uniform1f(uZoom, zoom);
     gl.uniform2f(uPan, panX, panY);
@@ -169,6 +201,7 @@ export class Renderer {
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, tex);
       gl.uniform1f(uOpacity, layer.opacity);
+      gl.uniform2f(uLayerOffset, layer.offsetX ?? 0, layer.offsetY ?? 0);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     }
 
@@ -186,6 +219,7 @@ export class Renderer {
   destroy() {
     const gl = this.gl;
     gl.deleteProgram(this.program);
+    gl.deleteProgram(this.checkerProgram);
     gl.deleteVertexArray(this.quadVAO);
     gl.deleteFramebuffer(this.framebuffer);
     gl.deleteTexture(this.compositeTexture);
@@ -220,10 +254,10 @@ export class Renderer {
     return vao;
   }
 
-  private createProgram(): WebGLProgram {
+  private createProgram(fragSrc: string = FRAG_SRC): WebGLProgram {
     const gl = this.gl;
     const vs = this.compileShader(gl.VERTEX_SHADER, VERT_SRC);
-    const fs = this.compileShader(gl.FRAGMENT_SHADER, FRAG_SRC);
+    const fs = this.compileShader(gl.FRAGMENT_SHADER, fragSrc);
     const prog = gl.createProgram()!;
     gl.attachShader(prog, vs);
     gl.attachShader(prog, fs);

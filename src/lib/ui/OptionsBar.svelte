@@ -35,6 +35,117 @@
         bind:value={editor.brushHardness} />
       <span class="unit">%</span>
     </div>
+  {:else if editor.activeTool === 'move'}
+    <span class="hint">拖拽移动当前图层（移出画布的部分会被裁掉）</span>
+  {:else if editor.activeTool === 'bucket'}
+    <div class="option">
+      <label for="bucket-mode">模式</label>
+      <select id="bucket-mode" class="select" bind:value={editor.bucketMode}>
+        <option value="similar">相似颜色</option>
+        <option value="fill">覆盖填充</option>
+      </select>
+    </div>
+
+    {#if editor.bucketMode === 'similar'}
+      <div class="divider"></div>
+      <div class="option">
+        <label for="bucket-tol">容差</label>
+        <input
+          id="bucket-tol"
+          type="range"
+          min="0" max="255" step="1"
+          bind:value={editor.bucketTolerance} />
+        <input
+          class="num"
+          type="number"
+          min="0" max="255"
+          bind:value={editor.bucketTolerance} />
+      </div>
+      <div class="divider"></div>
+      <span class="hint">在选区内点击填充相近颜色</span>
+    {:else}
+      <div class="divider"></div>
+      <span class="hint">点击直接填满整个选区（无选区则填满整层）</span>
+    {/if}
+  {:else if editor.activeTool === 'marquee'}
+    <div class="option">
+      <label for="marquee-shape">形状</label>
+      <select id="marquee-shape" class="select" bind:value={editor.marqueeShape}>
+        <option value="rect">矩形</option>
+        <option value="ellipse">椭圆</option>
+      </select>
+    </div>
+
+    <div class="divider"></div>
+
+    <div class="option">
+      <label for="marquee-feather">羽化</label>
+      <input
+        id="marquee-feather"
+        type="range"
+        min="0" max="100" step="1"
+        bind:value={editor.marqueeFeather} />
+      <input
+        class="num"
+        type="number"
+        min="0" max="500"
+        bind:value={editor.marqueeFeather} />
+      <span class="unit">px</span>
+    </div>
+
+    <div class="divider"></div>
+
+    <button class="btn" onclick={() => editor.clearSelection()}
+            disabled={!editor.hasSelection}>取消选区</button>
+    <button class="btn" onclick={() => editor.invertSelection()}>反选</button>
+  {:else if editor.activeTool === 'wand'}
+    <div class="option">
+      <label for="wand-tol">容差</label>
+      <input
+        id="wand-tol"
+        type="range"
+        min="0" max="255" step="1"
+        bind:value={editor.wandTolerance} />
+      <input
+        class="num"
+        type="number"
+        min="0" max="255"
+        bind:value={editor.wandTolerance} />
+    </div>
+    <div class="divider"></div>
+    <span class="hint">点击选中相近颜色的连通区域</span>
+  {:else if editor.activeTool === 'lasso'}
+    <span class="hint">拖拽画出自由选区</span>
+  {:else if editor.activeTool === 'eyedropper'}
+    <span class="hint">点击拾取图层像素颜色到前景色</span>
+  {:else if editor.activeTool === 'zoom'}
+    <span class="hint">点击放大，Alt+点击缩小</span>
+  {:else if editor.activeTool === 'crop'}
+    <span class="hint">拖出矩形裁剪画布（不可撤销）</span>
+  {:else if editor.activeTool === 'text'}
+    <div class="option">
+      <label for="text-font">字体</label>
+      <select id="text-font" class="select" bind:value={editor.textFont}>
+        <option value="sans-serif">Sans</option>
+        <option value="serif">Serif</option>
+        <option value="monospace">Mono</option>
+        <option value="'Microsoft YaHei', sans-serif">微软雅黑</option>
+        <option value="'SimSun', serif">宋体</option>
+      </select>
+    </div>
+    <div class="divider"></div>
+    <div class="option">
+      <label for="text-size">字号</label>
+      <input
+        id="text-size"
+        type="number"
+        min="4" max="512"
+        class="num"
+        bind:value={editor.textSize} />
+      <span class="unit">px</span>
+    </div>
+    <div class="divider"></div>
+    <span class="hint">点击画布输入文字，回车确认</span>
   {:else}
     <span class="hint">
       {editor.activeTool} 工具
@@ -74,6 +185,25 @@
     padding: 2px 4px;
     font-size: 11px;
   }
+  .select {
+    background: var(--bg-tertiary);
+    border: 1px solid var(--border);
+    border-radius: 3px;
+    color: var(--text-primary);
+    padding: 2px 4px;
+    font-size: 11px;
+  }
+  .btn {
+    background: var(--bg-tertiary);
+    border: 1px solid var(--border);
+    border-radius: 3px;
+    color: var(--text-primary);
+    padding: 3px 10px;
+    font-size: 11px;
+    cursor: pointer;
+  }
+  .btn:hover:not(:disabled) { background: var(--accent); color: var(--text-active); }
+  .btn:disabled { opacity: 0.4; cursor: default; }
   .unit {
     color: var(--text-secondary);
     font-size: 11px;
