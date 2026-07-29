@@ -16,46 +16,48 @@ function baseName(path: string): string {
   return parts[parts.length - 1] || 'Image';
 }
 
-// Load an image file into a new layer. If the image is larger than the current
-// document, the document grows to fit it. Returns the new layer id.
+// Load an image file into a new layer (需求5). The layer stays document-sized;
+// if the image is larger than the canvas, the overflow is NOT discarded — the
+// full image is kept in the layer's `source` cache so a later outward crop /
+// canvas-grow can reveal it (like Photoshop's "smart" placed pixels). Returns
+// the new layer id.
 export async function openImageAsLayer(path: string): Promise<string> {
   const img = await invoke<LoadedImage>('load_image', { path });
   const rgba = new Uint8ClampedArray(img.pixels);
-
-  // Grow the document if the incoming image doesn't fit.
-  if (img.width > editor.doc.width || img.height > editor.doc.height) {
-    editor.doc.width = Math.max(editor.doc.width, img.width);
-    editor.doc.height = Math.max(editor.doc.height, img.height);
-    bridge.resize(editor.doc.width, editor.doc.height);
-    // Existing layer textures must be re-uploaded after a resize.
-    for (const layer of editor.doc.layers) {
-      if (layer.pixels) bridge.uploadLayer(layer.id, layer.pixels);
-    }
-  }
 
   const layer = createLayerFromPixels(
     editor.doc.width, editor.doc.height, new Uint8ClampedArray(0),
     baseName(path),
   );
-  // Place the loaded image at the top-left of the (possibly larger) layer.
-  blitInto(layer.pixels!, rgba, img.width, img.height, editor.doc.width);
+  // Place the loaded image at the top-left of the canvas; clip to the canvas for
+  // the visible pixels but keep the whole image in the source cache.
+  blitClipped(layer.pixels!, editor.doc.width, editor.doc.height, rgba, img.width, img.height, 0, 0);
+  layer.source = { data: rgba, w: img.width, h: img.height, x: 0, y: 0 };
   editor.doc.layers.push(layer);
   editor.doc.activeLayerId = layer.id;
   bridge.uploadLayer(layer.id, layer.pixels!);
+  editor.dirty = true;
   return layer.id;
 }
 
-// Copy a tightly-packed srcW×srcH RGBA image into the top-left of a dst buffer
-// whose row stride is dstW pixels.
-function blitInto(
-  dst: ImageData, src: Uint8ClampedArray,
-  srcW: number, srcH: number, dstW: number,
+// Blit a src image into dst at document offset (ox, oy), clipping to the dst
+// canvas bounds. ox/oy may be negative.
+function blitClipped(
+  dst: ImageData, dstW: number, dstH: number,
+  src: Uint8ClampedArray, srcW: number, srcH: number,
+  ox: number, oy: number,
 ) {
   const d = dst.data;
-  for (let y = 0; y < srcH; y++) {
-    const srcRow = y * srcW * 4;
-    const dstRow = y * dstW * 4;
-    d.set(src.subarray(srcRow, srcRow + srcW * 4), dstRow);
+  for (let sy = 0; sy < srcH; sy++) {
+    const dy = sy + oy;
+    if (dy < 0 || dy >= dstH) continue;
+    for (let sx = 0; sx < srcW; sx++) {
+      const dx = sx + ox;
+      if (dx < 0 || dx >= dstW) continue;
+      const si = (sy * srcW + sx) * 4;
+      const di = (dy * dstW + dx) * 4;
+      d[di] = src[si]; d[di + 1] = src[si + 1]; d[di + 2] = src[si + 2]; d[di + 3] = src[si + 3];
+    }
   }
 }
 
@@ -79,9 +81,21 @@ export async function openImageDialog(): Promise<void> {
   await guardUnsaved(() => openImageAsDocument(path));
 }
 
+// Prompt for an image file and import it as a NEW layer in the current document
+// (需求5), without replacing the document. Requires an open document.
+export async function importImageDialog(): Promise<void> {
+  if (!editor.hasDocument) return;
+  const path = await open({
+    multiple: false,
+    filters: [{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'webp'] }],
+  });
+  if (typeof path !== 'string') return;
+  await openImageAsLayer(path);
+}
+
 // If the document is dirty, ask the user before discarding it. Runs `proceed`
 // either immediately (clean) or after they confirm. Uses the in-app modal.
-async function guardUnsaved(proceed: () => void | Promise<void>): Promise<void> {
+export async function guardUnsaved(proceed: () => void | Promise<void>): Promise<void> {
   if (!editor.dirty) { await proceed(); return; }
   editor.showModal(
     '当前文档有未保存的修改，打开新文件将丢弃这些修改。是否继续？',
@@ -115,7 +129,8 @@ export function compositeAllLayers(): Uint8ClampedArray {
   return out;
 }
 
-// Export the composited image to a path (format from extension).
+// Export the composited image to a path (format from extension). Legacy simple
+// path, still used by the AI `export_image` command.
 export async function exportImage(path: string): Promise<void> {
   const flat = compositeAllLayers();
   await invoke('save_image', {
@@ -126,16 +141,35 @@ export async function exportImage(path: string): Promise<void> {
   });
 }
 
-// Prompt for a destination and export the composited image.
-export async function exportImageDialog(): Promise<void> {
+export interface ExportOptions {
+  format: 'png' | 'jpeg' | 'webp';
+  jpegQuality?: number;      // 1..100
+  pngColor?: 'rgba' | 'rgb' | 'gray';
+  pngCompression?: 'fast' | 'default' | 'best';
+  background?: string;       // '#rrggbb' flatten color for JPEG
+  scale?: number;            // output scale multiplier
+}
+
+// Export with rich options (需求6). Picks a destination then invokes the Rust
+// save_image_ex encoder with the chosen settings.
+export async function exportImageWith(opts: ExportOptions): Promise<void> {
+  const ext = opts.format === 'jpeg' ? 'jpg' : opts.format;
   const path = await save({
-    filters: [
-      { name: 'PNG', extensions: ['png'] },
-      { name: 'JPEG', extensions: ['jpg', 'jpeg'] },
-      { name: 'WebP', extensions: ['webp'] },
-    ],
+    defaultPath: `未命名.${ext}`,
+    filters: [{ name: opts.format.toUpperCase(), extensions: [ext] }],
   });
-  if (typeof path === 'string') {
-    await exportImage(path);
-  }
+  if (typeof path !== 'string') return;
+  const flat = compositeAllLayers();
+  await invoke('save_image_ex', {
+    path,
+    width: editor.doc.width,
+    height: editor.doc.height,
+    pixels: Array.from(flat),
+    options: opts,
+  });
+}
+
+// Open the export-options dialog (需求6).
+export function exportImageDialog(): void {
+  editor.openDialog('export');
 }

@@ -39,6 +39,8 @@ export const ACTIONS: KeyAction[] = [
   tool('pencil', '铅笔', 'n'),
   tool('eraser', '橡皮擦', 'e'),
   tool('bucket', '油漆桶', 'g'),
+  tool('shape', '形状', 'u'),
+  tool('curve', '曲线', 'p'),
   tool('text', '文字', 't'),
   tool('zoom', '缩放', 'z'),
   { id: 'edit.undo', label: '撤销', category: '编辑', defaultKey: 'ctrl+z',

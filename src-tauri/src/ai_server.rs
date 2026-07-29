@@ -20,6 +20,28 @@ use tauri::{AppHandle, Emitter};
 
 pub const DEFAULT_PORT: u16 = 8787;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Keep at most this many server log lines in memory (oldest dropped).
+const LOG_CAP: usize = 500;
+
+/// In-memory ring of server log lines, surfaced to the frontend via the
+/// `get_server_log` command. With `windows_subsystem = "windows"` there is no
+/// console to print to, so startup/bind messages land here instead.
+#[derive(Clone, Default)]
+pub struct ServerLog(Arc<Mutex<Vec<String>>>);
+
+impl ServerLog {
+    pub fn push(&self, msg: impl Into<String>) {
+        let mut v = self.0.lock().unwrap();
+        v.push(msg.into());
+        if v.len() > LOG_CAP {
+            let excess = v.len() - LOG_CAP;
+            v.drain(0..excess);
+        }
+    }
+    pub fn snapshot(&self) -> Vec<String> {
+        self.0.lock().unwrap().clone()
+    }
+}
 
 /// A command dispatched from HTTP to the frontend.
 ///
@@ -74,17 +96,17 @@ struct HttpCommand {
 }
 
 /// Spawn the HTTP server on a background thread.
-pub fn start(app: AppHandle, pending: PendingMap, port: u16) {
+pub fn start(app: AppHandle, pending: PendingMap, log: ServerLog, port: u16) {
     std::thread::spawn(move || {
         let addr = format!("127.0.0.1:{port}");
         let server = match tiny_http::Server::http(&addr) {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("[ai_server] failed to bind {addr}: {e}");
+                log.push(format!("[ai_server] failed to bind {addr}: {e}"));
                 return;
             }
         };
-        eprintln!("[ai_server] listening on http://{addr}");
+        log.push(format!("[ai_server] listening on http://{addr}"));
 
         for mut request in server.incoming_requests() {
             let method = request.method().clone();

@@ -1,8 +1,18 @@
 <script lang="ts">
   import { editor } from '../stores/editor.svelte';
-  import { openImageDialog, exportImageDialog } from '../file-service';
-  import { saveCapixDialog, openCapixDialog } from '../capix-service';
+  import { openImageDialog, exportImageDialog, importImageDialog } from '../file-service';
+  import { saveCapixDialog, saveCapixCurrent, openCapixDialog } from '../capix-service';
+  import { closeDocumentGuarded } from '../doc-service';
   import { runCommand } from '../engine/commands';
+  import { getCurrentWindow } from '@tauri-apps/api/window';
+  import appIcon from '../../assets/app-icon.png';
+
+  // Custom window controls (需求11): the native title bar is disabled
+  // (tauri.conf decorations:false), so we drive min/max/close ourselves.
+  const appWindow = getCurrentWindow();
+  function minimize() { appWindow.minimize(); }
+  function toggleMaximize() { appWindow.toggleMaximize(); }
+  function closeWindow() { appWindow.close(); }
 
   interface MenuAction {
     label: string;
@@ -16,15 +26,26 @@
 
   const menus = $derived([
     menu('文件', [
+      { label: '新建…', run: () => editor.openDialog('new-document') },
       { label: '打开图片…', run: () => openImageDialog() },
       { label: '打开 .capix…', run: () => openCapixDialog() },
-      { label: '另存为 .capix…', run: () => saveCapixDialog() },
-      { label: '导出图片…', run: () => exportImageDialog() },
+      { label: '导入图片…', run: () => importImageDialog(), disabled: !editor.hasDocument },
+      { label: '保存', run: () => saveCapixCurrent(), disabled: !editor.hasDocument },
+      { label: '另存为 .capix…', run: () => saveCapixDialog(), disabled: !editor.hasDocument },
+      { label: '导出图片…', run: () => exportImageDialog(), disabled: !editor.hasDocument },
+      { label: '关闭文档', run: () => closeDocumentGuarded(), disabled: !editor.hasDocument },
     ]),
     menu('编辑', [
       { label: '撤销', run: () => editor.undo(), disabled: !editor.history.canUndo },
       { label: '重做', run: () => editor.redo(), disabled: !editor.history.canRedo },
       { label: '快捷键设置…', run: () => editor.openDialog('keybindings') },
+      { label: '首选项…', run: () => editor.openDialog('preferences') },
+    ]),
+    menu('选择', [
+      { label: '全选', run: () => editor.selectAll(), disabled: !editor.hasDocument },
+      { label: '取消选择', run: () => editor.clearSelection(), disabled: !editor.hasSelection },
+      { label: '反选', run: () => editor.invertSelection(), disabled: !editor.hasDocument },
+      { label: '删除选区内容', run: () => editor.deleteSelection(), disabled: !editor.hasDocument },
     ]),
     menu('图像', [
       { label: '图像大小…', run: () => editor.openDialog('image-size') },
@@ -83,7 +104,10 @@
   }
 </script>
 
-<div class="menubar" role="menubar" tabindex="-1" onmouseleave={closeMenu}>
+<!-- The whole bar is the window drag region; interactive children opt out via
+     their own pointer handling (buttons sit above the drag layer). -->
+<div class="menubar" role="menubar" tabindex="-1" onmouseleave={closeMenu} data-tauri-drag-region>
+  <img class="app-icon" src={appIcon} alt="Capix" draggable="false" />
   {#each menus as m}
     <div class="menu-item"
          class:active={openMenu === m.label}>
@@ -103,7 +127,18 @@
       {/if}
     </div>
   {/each}
-  <div class="title">Capix</div>
+  <div class="spacer" data-tauri-drag-region></div>
+  <div class="win-controls">
+    <button class="win-btn" title="最小化" aria-label="最小化" onclick={minimize}>
+      <svg width="10" height="10" viewBox="0 0 10 10"><rect x="1" y="5" width="8" height="1" fill="currentColor"/></svg>
+    </button>
+    <button class="win-btn" title="最大化/还原" aria-label="最大化" onclick={toggleMaximize}>
+      <svg width="10" height="10" viewBox="0 0 10 10"><rect x="1.5" y="1.5" width="7" height="7" fill="none" stroke="currentColor" stroke-width="1"/></svg>
+    </button>
+    <button class="win-btn close" title="关闭" aria-label="关闭" onclick={closeWindow}>
+      <svg width="10" height="10" viewBox="0 0 10 10"><path d="M1 1 L9 9 M9 1 L1 9" stroke="currentColor" stroke-width="1.2"/></svg>
+    </button>
+  </div>
 </div>
 
 <style>
@@ -160,10 +195,31 @@
     background: none;
     color: var(--text-secondary);
   }
-  .title {
-    margin-left: auto;
-    padding: 0 12px;
-    color: var(--text-secondary);
-    font-weight: 600;
+  .app-icon {
+    width: 18px;
+    height: 18px;
+    margin: 0 6px 0 4px;
+    -webkit-user-drag: none;
+    user-select: none;
+    flex: 0 0 auto;
   }
+  .spacer { flex: 1 1 auto; align-self: stretch; }
+  .win-controls {
+    display: flex;
+    align-items: stretch;
+    height: 100%;
+    flex: 0 0 auto;
+  }
+  .win-btn {
+    width: 42px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: none;
+    border: none;
+    color: var(--text-secondary);
+    cursor: pointer;
+  }
+  .win-btn:hover { background: var(--bg-tertiary); color: var(--text-primary); }
+  .win-btn.close:hover { background: #e11d48; color: #fff; }
 </style>

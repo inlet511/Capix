@@ -1,5 +1,6 @@
 <script lang="ts">
   import { editor } from '../stores/editor.svelte';
+  import eyedropperIcon from '../../assets/tool-icons/eyedropper.svg?raw';
 
   // HSV picker (SAI/PS style): saturation-value square + hue bar, plus swatches.
   // Edits the foreground color. Kept self-contained (no external color libs).
@@ -81,18 +82,121 @@
   function onHueUp(e: PointerEvent) { hueDrag = false; (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId); }
 
   const hueColor = $derived.by(() => { const c = hsvToRgb(h, 1, 1); return rgbToHex(c.r, c.g, c.b); });
+
+  // The SV square can eat a lot of vertical space. Let the user drag a handle
+  // below it to shrink/grow its height, freeing room for the swatches. Height
+  // is persisted to localStorage; 0/undefined means "auto" (square, 1:1).
+  const SV_MIN = 60, SV_MAX = 400;
+  let svHeight = $state<number>(loadSvHeight());
+  function loadSvHeight(): number {
+    const n = Number(localStorage.getItem('capix.colorSvHeight'));
+    return Number.isFinite(n) && n >= SV_MIN ? Math.min(n, SV_MAX) : 0; // 0 = auto
+  }
+  let resizing = $state(false);
+  let startY = 0, startH = 0;
+  function onResizeDown(e: PointerEvent) {
+    resizing = true;
+    startY = e.clientY;
+    // Resolve current rendered height (handles the initial "auto"/square case).
+    const sq = (e.currentTarget as HTMLElement).previousElementSibling as HTMLElement | null;
+    startH = sq ? sq.getBoundingClientRect().height : (svHeight || SV_MIN);
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    e.preventDefault();
+  }
+  function onResizeMove(e: PointerEvent) {
+    if (!resizing) return;
+    svHeight = Math.max(SV_MIN, Math.min(SV_MAX, startH + (e.clientY - startY)));
+  }
+  function onResizeUp(e: PointerEvent) {
+    if (!resizing) return;
+    resizing = false;
+    (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
+    try { localStorage.setItem('capix.colorSvHeight', String(Math.round(svHeight))); } catch { /* ignore */ }
+  }
+
+  // Rename a swatch group via a prompt (kept lightweight; no modal dialog).
+  function renameGroup(i: number) {
+    const cur = editor.swatchGroups[i];
+    if (!cur) return;
+    const name = window.prompt('色板组名称', cur.name);
+    if (name != null) editor.renameSwatchGroup(i, name);
+  }
+
+  // RGB readout derived from foreground (需求10).
+  const rgb = $derived(hexToRgb(editor.foregroundColor));
+  function setR(val: number) { const c = hexToRgb(editor.foregroundColor); editor.foregroundColor = rgbToHex(clamp255(val), c.g, c.b); }
+  function setG(val: number) { const c = hexToRgb(editor.foregroundColor); editor.foregroundColor = rgbToHex(c.r, clamp255(val), c.b); }
+  function setB(val: number) { const c = hexToRgb(editor.foregroundColor); editor.foregroundColor = rgbToHex(c.r, c.g, clamp255(val)); }
+  function clamp255(n: number) { return Math.max(0, Math.min(255, Math.round(n || 0))); }
+
+  // Alpha 0-100% ↔ 0-1 (需求10). Applies to the brush/shape foreground.
+  const alphaPct = $derived(Math.round(editor.foregroundAlpha * 100));
+
+  // Copy a string to the clipboard (WebView clipboard API; text needs no plugin).
+  let copied = $state<string | null>(null);
+  async function copy(text: string) {
+    try { await navigator.clipboard.writeText(text); copied = text; setTimeout(() => { if (copied === text) copied = null; }, 1000); }
+    catch { /* clipboard blocked */ }
+  }
+
+  const hexStr = $derived(editor.foregroundColor);
+  const rgbStr = $derived(`rgb(${rgb.r}, ${rgb.g}, ${rgb.b})`);
+
+  // Which format the single input row shows; click the label to toggle.
+  let fmtMode = $state<'hex' | 'rgb'>('hex');
+
+  // Screen/canvas eyedropper with magnifier loupe (需求10). Uses the native
+  // EyeDropper API when available (Chromium/WebView2 exposes it and it can sample
+  // the whole screen); falls back to activating the in-canvas eyedropper tool.
+  let picking = $state(false);
+  async function startScreenPick() {
+    const EyeDropperCtor = (window as unknown as { EyeDropper?: new () => { open: () => Promise<{ sRGBHex: string }> } }).EyeDropper;
+    if (EyeDropperCtor) {
+      picking = true;
+      try {
+        const res = await new EyeDropperCtor().open();
+        if (res?.sRGBHex) editor.foregroundColor = res.sRGBHex;
+      } catch { /* cancelled */ }
+      picking = false;
+    } else {
+      // No native API: fall back to the canvas eyedropper tool.
+      editor.activeTool = 'eyedropper';
+    }
+  }
 </script>
 
 <div class="color-panel">
+  <!-- Foreground/background swatches (moved here from the toolbar). Overlapping
+       fg (front) + bg (behind) with swap (X) / reset (D), SAI/PS style.
+       The screen eyedropper sits to the right of this area. -->
+  <div class="fgbg">
+    <div class="swatch-stack">
+      <button class="swatch fg" style="background:{editor.foregroundColor}" title="前景色"
+              aria-label="前景色"></button>
+      <button class="swatch bg" style="background:{editor.backgroundColor}" title="背景色（点击设为前景）"
+              aria-label="背景色" onclick={() => editor.foregroundColor = editor.backgroundColor}></button>
+    </div>
+    <div class="fgbg-ctrls">
+      <button class="mini" title="交换前景/背景 (X)" onclick={() => editor.swapColors()}>⇄</button>
+      <button class="mini" title="默认黑白 (D)" onclick={() => editor.resetColors()}>◐</button>
+    </div>
+    <button class="tbtn picker" class:active={picking} title="屏幕拾色器（放大镜）"
+            aria-label="屏幕拾色器" onclick={startScreenPick}>{@html eyedropperIcon}</button>
+  </div>
+
   <!-- SV square: background is the pure hue, with white→transparent (left→right)
-       and transparent→black (top→bottom) gradients layered on top. -->
+       and transparent→black (top→bottom) gradients layered on top.
+       Height is user-resizable via the handle below (0 = auto square). -->
   <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div class="sv" style="background-color:{hueColor}"
+  <div class="sv" style="background-color:{hueColor};{svHeight ? `height:${svHeight}px;aspect-ratio:auto;` : ''}"
        onpointerdown={onSvDown} onpointermove={onSvMove} onpointerup={onSvUp}>
     <div class="sv-white"></div>
     <div class="sv-black"></div>
     <div class="sv-cursor" style="left:{s * 100}%; top:{(1 - v) * 100}%"></div>
   </div>
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div class="sv-resize" class:resizing title="拖动调整拾色区域高度"
+       onpointerdown={onResizeDown} onpointermove={onResizeMove} onpointerup={onResizeUp}></div>
 
   <!-- Hue bar -->
   <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -100,14 +204,45 @@
     <div class="hue-cursor" style="left:{(h / 360) * 100}%"></div>
   </div>
 
-  <!-- Hex + numeric readout -->
-  <div class="readout">
-    <input class="hex" type="text" value={editor.foregroundColor}
-           onchange={(e) => { const val = (e.currentTarget as HTMLInputElement).value; if (/^#[0-9a-fA-F]{6}$/.test(val)) editor.foregroundColor = val; }} />
-    <button class="add" title="添加到色板" onclick={() => editor.addSwatch(editor.foregroundColor)}>+</button>
+  <!-- HEX / RGB share one row; click the label to switch mode. -->
+  <div class="fmt-row">
+    <button class="fmt-label toggle" title="点击切换 HEX / RGB"
+            onclick={() => fmtMode = fmtMode === 'hex' ? 'rgb' : 'hex'}>{fmtMode === 'hex' ? 'HEX' : 'RGB'}</button>
+    {#if fmtMode === 'hex'}
+      <input class="fmt-input" type="text" value={hexStr}
+             onchange={(e) => { const val = (e.currentTarget as HTMLInputElement).value; if (/^#[0-9a-fA-F]{6}$/.test(val)) editor.foregroundColor = val; }} />
+      <button class="copy" class:done={copied === hexStr} title="复制 HEX" onclick={() => copy(hexStr)}>{copied === hexStr ? '✓' : '⧉'}</button>
+    {:else}
+      <input class="rgb-input" type="number" min="0" max="255" value={rgb.r} onchange={(e) => setR(+(e.currentTarget as HTMLInputElement).value)} />
+      <input class="rgb-input" type="number" min="0" max="255" value={rgb.g} onchange={(e) => setG(+(e.currentTarget as HTMLInputElement).value)} />
+      <input class="rgb-input" type="number" min="0" max="255" value={rgb.b} onchange={(e) => setB(+(e.currentTarget as HTMLInputElement).value)} />
+      <button class="copy" class:done={copied === rgbStr} title="复制 RGB" onclick={() => copy(rgbStr)}>{copied === rgbStr ? '✓' : '⧉'}</button>
+    {/if}
   </div>
 
-  <!-- Swatches -->
+  <!-- Alpha row: opacity for the brush/shape foreground -->
+  <div class="fmt-row">
+    <span class="fmt-label">A</span>
+    <input class="alpha-range" type="range" min="0" max="100" value={alphaPct}
+           oninput={(e) => editor.foregroundAlpha = +(e.currentTarget as HTMLInputElement).value / 100} />
+    <span class="alpha-val">{alphaPct}%</span>
+  </div>
+
+  <!-- Swatch group tabs: switch between palettes, add / rename / delete groups. -->
+  <div class="group-tabs">
+    {#each editor.swatchGroups as g, i}
+      <button class="group-tab" class:active={i === editor.activeSwatchGroup}
+              title={g.name}
+              ondblclick={() => renameGroup(i)}
+              onclick={() => editor.selectSwatchGroup(i)}>{g.name}</button>
+    {/each}
+    <button class="group-add" title="新建色板组" onclick={() => editor.addSwatchGroup()}>+</button>
+    {#if editor.swatchGroups.length > 1}
+      <button class="group-del" title="删除当前色板组" onclick={() => editor.removeSwatchGroup(editor.activeSwatchGroup)}>🗑</button>
+    {/if}
+  </div>
+
+  <!-- Swatches of the active group -->
   <div class="swatches">
     {#each editor.swatches as c}
       <!-- svelte-ignore a11y_no_static_element_interactions a11y_click_events_have_key_events -->
@@ -115,8 +250,11 @@
            onclick={() => editor.foregroundColor = c}
            oncontextmenu={(e) => { e.preventDefault(); editor.removeSwatch(c); }}></div>
     {/each}
+    <!-- Trailing "+" cell: adds the current foreground color to this group. -->
+    <button class="sw sw-add" title="添加当前前景色" aria-label="添加当前前景色"
+            onclick={() => editor.addSwatch(editor.foregroundColor)}>+</button>
   </div>
-  <div class="hint">左键取色，右键删除</div>
+  <div class="hint">左键取色，右键删除；双击标签重命名</div>
 </div>
 
 <style>
@@ -131,12 +269,62 @@
     background: linear-gradient(to right, #f00 0%, #ff0 17%, #0f0 33%, #0ff 50%, #00f 67%, #f0f 83%, #f00 100%); }
   .hue-cursor { position: absolute; top: -2px; width: 4px; height: 18px; margin-left: -2px;
     background: #fff; border: 1px solid #000; border-radius: 2px; pointer-events: none; }
-  .readout { display: flex; gap: 6px; }
-  .hex { flex: 1; background: var(--bg-tertiary); border: 1px solid var(--border);
-    border-radius: 3px; color: var(--text-primary); font-size: 11px; padding: 3px 6px; font-family: monospace; }
-  .add { width: 24px; background: var(--bg-tertiary); border: 1px solid var(--border);
-    border-radius: 3px; color: var(--text-primary); cursor: pointer; }
-  .swatches { display: grid; grid-template-columns: repeat(8, 1fr); gap: 3px; }
+  .tbtn { background: var(--bg-tertiary); border: 1px solid var(--border);
+    border-radius: 3px; color: var(--text-primary); font-size: 11px; padding: 4px 6px; cursor: pointer; }
+  .tbtn:hover { border-color: var(--accent); }
+  .tbtn.active { background: var(--accent); color: var(--text-active); border-color: var(--accent); }
+  /* Screen picker sits at the right edge of the fg/bg row; icon-only button. */
+  .picker { margin-left: auto; align-self: center; display: flex; align-items: center;
+    justify-content: center; padding: 6px; color: var(--text-primary); }
+  .picker :global(svg) { width: 16px; height: 16px; display: block; pointer-events: none; }
+  /* Drag handle to resize the SV square height. */
+  .sv-resize { height: 8px; margin: -2px 0; cursor: ns-resize; touch-action: none;
+    display: flex; align-items: center; justify-content: center; }
+  .sv-resize::after { content: ''; width: 28px; height: 3px; border-radius: 2px; background: var(--border); }
+  .sv-resize:hover::after, .sv-resize.resizing::after { background: var(--accent); }
+  .fmt-row { display: flex; align-items: center; gap: 4px; }
+  .fmt-label { width: 30px; color: var(--text-secondary); font-size: 10px; font-family: monospace; }
+  .fmt-label.toggle { background: none; border: none; padding: 0; text-align: left; cursor: pointer; }
+  .fmt-label.toggle:hover { color: var(--text-primary); }
+  .fmt-input { flex: 1; background: var(--bg-tertiary); border: 1px solid var(--border);
+    border-radius: 3px; color: var(--text-primary); font-size: 11px; padding: 3px 6px; font-family: monospace; min-width: 0; }
+  .rgb-input { width: 0; flex: 1; background: var(--bg-tertiary); border: 1px solid var(--border);
+    border-radius: 3px; color: var(--text-primary); font-size: 11px; padding: 3px 2px; text-align: center;
+    appearance: textfield; -moz-appearance: textfield; }
+  .rgb-input::-webkit-inner-spin-button, .rgb-input::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
+  .alpha-range { flex: 1; min-width: 0; }
+  .alpha-val { width: 34px; text-align: right; color: var(--text-secondary); font-size: 10px; font-family: monospace; }
+  .copy { width: 22px; background: var(--bg-tertiary); border: 1px solid var(--border);
+    border-radius: 3px; color: var(--text-secondary); cursor: pointer; font-size: 11px; padding: 3px 0; flex: 0 0 auto; }
+  .copy:hover { color: var(--text-primary); border-color: var(--accent); }
+  .copy.done { color: #4caf50; border-color: #4caf50; }
+  /* Foreground/background swatches (moved from the toolbar). */
+  .fgbg { display: flex; align-items: center; gap: 8px; }
+  .swatch-stack { position: relative; width: 40px; height: 40px; flex: 0 0 auto; }
+  .swatch { position: absolute; width: 26px; height: 26px; border: 1px solid var(--border);
+    border-radius: 3px; padding: 0; cursor: pointer; }
+  .swatch.fg { top: 0; left: 0; z-index: 2; box-shadow: 0 0 0 1px #0006; }
+  .swatch.bg { bottom: 0; right: 0; z-index: 1; box-shadow: 0 0 0 1px #0006; }
+  .fgbg-ctrls { display: flex; flex-direction: column; gap: 2px; }
+  .mini { width: 18px; height: 18px; background: var(--bg-tertiary); border: 1px solid var(--border);
+    border-radius: 3px; color: var(--text-secondary); cursor: pointer; font-size: 11px; padding: 0; line-height: 1; }
+  .mini:hover { color: var(--text-primary); border-color: var(--accent); }
+  /* Swatch group tabs. */
+  .group-tabs { display: flex; flex-wrap: wrap; gap: 3px; align-items: center; }
+  .group-tab { background: var(--bg-tertiary); border: 1px solid var(--border); border-radius: 3px;
+    color: var(--text-secondary); font-size: 10px; padding: 2px 6px; cursor: pointer; max-width: 90px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .group-tab:hover { color: var(--text-primary); }
+  .group-tab.active { background: var(--accent); color: var(--text-active); border-color: var(--accent); }
+  .group-add, .group-del { background: var(--bg-tertiary); border: 1px solid var(--border); border-radius: 3px;
+    color: var(--text-secondary); font-size: 11px; padding: 2px 6px; cursor: pointer; line-height: 1; }
+  .group-add:hover, .group-del:hover { color: var(--text-primary); border-color: var(--accent); }
+  .swatches { display: grid; grid-template-columns: repeat(8, 1fr); gap: 3px; min-height: 20px; }
   .sw { aspect-ratio: 1; border: 1px solid var(--border); border-radius: 3px; cursor: pointer; }
+  /* Trailing add cell: dashed empty slot with a plus sign. */
+  .sw-add { display: flex; align-items: center; justify-content: center; padding: 0;
+    background: var(--bg-tertiary); border: 1px dashed var(--border);
+    color: var(--text-secondary); font-size: 13px; line-height: 1; }
+  .sw-add:hover { color: var(--text-primary); border-color: var(--accent); }
   .hint { color: var(--text-secondary); font-size: 10px; }
 </style>

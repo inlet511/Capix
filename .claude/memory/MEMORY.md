@@ -6,3 +6,4 @@
 - [构建的两个坑](build-gotchas.md) — pnpm 需 CI=true、Tauri 目录改名后清 build 缓存
 - [工具接线三处](tool-wiring.md) — 工具从图标到可用要接命令/画布输入/选项栏，哪些工具还没接
 - [撤销/重做机制](undo-history.md) — 所有像素编辑统一走差异区域快照，画笔/填充/油漆桶/移动都可撤销
+- [面板停靠树模型](panel-docking-tree.md) — 嵌套分割树+标签组，改布局逻辑先读；数据模型/响应式规则/落点判定

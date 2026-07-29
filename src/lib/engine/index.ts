@@ -14,3 +14,5 @@ export type { PixelTransformOp } from './transform';
 export { createDocumentFromLayer } from './document';
 export { rasterizeText, blitText } from './text';
 export type { TextOptions, RasterizedText } from './text';
+export { rasterizeShape, rasterizeBezier } from './shapes';
+export type { ShapeKind, LineStyle, ShapeStyle, ShapeSpec, BezierSpec } from './shapes';

@@ -16,6 +16,10 @@ export interface StrokeOptions {
   erase?: boolean;
   // Brush head shape (需求4): 'round' (default) or 'square'.
   brushType?: 'round' | 'square';
+  // Custom image brush head (需求7): a grayscale alpha mask sampled and scaled
+  // to the brush diameter. When present it overrides brushType's procedural
+  // shape. `data` is length sw*sh, 0..255 coverage.
+  stamp?: { data: Uint8Array; w: number; h: number } | null;
   // Dab spacing as a fraction of diameter (需求4). 0/undefined = auto (derived
   // from hardness, the original behavior).
   spacing?: number;
@@ -23,6 +27,9 @@ export interface StrokeOptions {
   // the 0.5 threshold (no anti-aliasing), spacing is tightened. The head shape
   // still comes from brushType (square = classic pixel pencil, round = round).
   pencil?: boolean;
+  // Stroke opacity 0..1 (需求10). Multiplies the whole stroke's alpha at
+  // composite time (not per-dab, so overlapping dabs don't build up past it).
+  opacity?: number;
 }
 
 export interface DirtyRect { minX: number; minY: number; maxX: number; maxY: number }
@@ -117,11 +124,23 @@ export class StrokeSession {
 
     const square = this.opts.brushType === 'square';
     const pencil = !!this.opts.pencil;
+    const stamp = this.opts.stamp;
 
     for (let py = minY; py <= maxY; py++) {
       for (let px = minX; px <= maxX; px++) {
         let cov: number;
-        if (square) {
+        if (stamp && stamp.w > 0 && stamp.h > 0) {
+          // Sample the stamp image scaled to the dab's bounding box (2r × 2r),
+          // centered on (x, y). Nearest-neighbor is fine for brush masks.
+          const u = (px - x) / (2 * r) + 0.5;
+          const vv = (py - y) / (2 * r) + 0.5;
+          if (u < 0 || u >= 1 || vv < 0 || vv >= 1) { cov = 0; }
+          else {
+            const sx = Math.min(stamp.w - 1, Math.floor(u * stamp.w));
+            const sy = Math.min(stamp.h - 1, Math.floor(vv * stamp.h));
+            cov = stamp.data[sy * stamp.w + sx] / 255;
+          }
+        } else if (square) {
           // Square head: coverage from the max-axis (Chebyshev) distance so the
           // dab is a box; same inner/outer falloff for a soft-edged square.
           const d = Math.max(Math.abs(px - x), Math.abs(py - y));
@@ -154,6 +173,7 @@ export class StrokeSession {
     const buf = this.strokeBuf;
     const mask = this.opts.mask;
     const erase = this.opts.erase;
+    const opacity = this.opts.opacity ?? 1;
     const w = this.width;
     const { r: cr, g: cg, b: cb } = this.opts.color;
     const lcr = SRGB_TO_LINEAR[cr];
@@ -166,7 +186,8 @@ export class StrokeSession {
         const i = py * w + px;
         // Scale brush coverage by the selection mask so paint stays inside the
         // selection and fades across feathered edges. No mask = full coverage.
-        const cov = mask ? (buf[i] * mask[i]) / 255 : buf[i];
+        let cov = mask ? (buf[i] * mask[i]) / 255 : buf[i];
+        cov *= opacity;
         const p = i * 4;
         if (cov === 0) {
           data[p] = base[p];

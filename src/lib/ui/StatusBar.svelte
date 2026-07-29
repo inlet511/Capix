@@ -31,7 +31,7 @@
 </script>
 
 <div class="statusbar">
-  <span>{editor.doc.width} × {editor.doc.height} px</span>
+  <span>{editor.hasDocument ? `${editor.doc.width} × ${editor.doc.height} px` : '无文档'}</span>
 
   <div class="zoom">
     <button class="z-btn" title="缩小" onclick={() => zoomBy(0.8)}>−</button>

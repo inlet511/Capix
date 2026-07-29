@@ -17,27 +17,25 @@
   import ImageSizeDialog from './lib/ui/ImageSizeDialog.svelte';
   import AdjustmentDialog from './lib/ui/adjustments/AdjustmentDialog.svelte';
   import ColorPanel from './lib/ui/ColorPanel.svelte';
-  import DockZone from './lib/ui/DockZone.svelte';
-  import { PANEL_TITLES, type DockZone as DockZoneT } from './lib/engine/layout';
+  import DockRegion from './lib/ui/DockRegion.svelte';
+  import NewDocumentDialog from './lib/ui/NewDocumentDialog.svelte';
+  import ExportDialog from './lib/ui/ExportDialog.svelte';
+  import PreferencesDialog from './lib/ui/PreferencesDialog.svelte';
+  import { PANEL_TITLES } from './lib/engine/layout';
+  import { computeDropTarget } from './lib/engine/dock-hit';
+  import { openImageDialog } from './lib/file-service';
+  import { openCapixDialog } from './lib/capix-service';
+  import welcomeBg from './assets/welcome-bg.png';
 
   // ---- Panel dock drag-and-drop ----------------------------------------
-  // Panels set editor.dragPanelId on titlebar pointerdown; here we own the
-  // document-level pointermove/up that drive the drag. `moved` gates a click
-  // vs a real drag (4px threshold). A dragged floating panel follows the
-  // cursor; a docked panel highlights the drop zone (editor.dropZone) and on
-  // release docks there or floats if dropped in the center.
+  // Panels/tabs set editor.dragPanelId on pointerdown; here we own the
+  // document-level pointermove/up that drive the drag. `dragMoved` gates a click
+  // vs a real drag (4px threshold). A dragged floating panel follows the cursor;
+  // any dragged panel resolves a precise drop target via computeDropTarget and
+  // shows a highlight rect (editor.dropRect). On release it docks/tabs/splits or
+  // floats per the target.
   let dragMoved = false;
   let floatGrabDX = NaN, floatGrabDY = NaN;
-
-  // Map a screen point to a drop zone. Generous bands so docking is easy to
-  // hit: bottom 25%, left/right 30% strips; the middle stays floating.
-  function hitZone(x: number, y: number): DockZoneT {
-    const w = window.innerWidth, h = window.innerHeight;
-    if (y > h * 0.75) return 'bottom';
-    if (x < w * 0.30) return 'left';
-    if (x > w * 0.70) return 'right';
-    return 'floating';
-  }
 
   function onDocPointerMove(e: PointerEvent) {
     const id = editor.dragPanelId;
@@ -47,44 +45,48 @@
       dragMoved = true;
       floatGrabDX = NaN; floatGrabDY = NaN;
     }
-    const p = editor.layout.panels[id];
-    // Always show the drop-zone highlight so the user sees where it will land.
-    editor.dropZone = hitZone(e.clientX, e.clientY);
-    // A floating panel also follows the cursor while dragging.
-    if (p?.zone === 'floating') {
+    const isFloating = editor.layout.floating.includes(id);
+    // A floating panel follows the cursor while dragging.
+    if (isFloating) {
+      const f = editor.floatRect(id);
       if (Number.isNaN(floatGrabDX)) {
-        floatGrabDX = e.clientX - p.float.x;
-        floatGrabDY = e.clientY - p.float.y;
+        floatGrabDX = e.clientX - f.x;
+        floatGrabDY = e.clientY - f.y;
       }
       editor.setPanelFloatRect(id, {
-        ...p.float,
+        ...f,
         x: Math.max(0, Math.min(window.innerWidth - 40, e.clientX - floatGrabDX)),
         y: Math.max(0, Math.min(window.innerHeight - 24, e.clientY - floatGrabDY)),
       });
     }
+    // Resolve where it would land and highlight that spot.
+    const hit = computeDropTarget(e.clientX, e.clientY);
+    editor.dropTarget = hit.target;
+    editor.dropRect = hit.rect;
   }
 
   function onDocPointerUp(e: PointerEvent) {
     const id = editor.dragPanelId;
     if (!id) return;
     editor.dragPanelId = null;
-    const p = editor.layout.panels[id];
     // Decide drag-vs-click from the actual start→end distance, independent of
     // whether pointermove fired (more robust across WebView quirks).
     const moved = Math.abs(e.clientX - editor.dragStartX) >= 4
                || Math.abs(e.clientY - editor.dragStartY) >= 4;
-    // Any dragged panel (docked or floating) re-docks/floats by drop point.
-    if (p && moved) {
-      const target = hitZone(e.clientX, e.clientY);
-      if (target === 'floating') {
-        const f = p.float ?? { x: 100, y: 100, w: 240, h: 320 };
+    if (moved) {
+      const target = editor.dropTarget ?? computeDropTarget(e.clientX, e.clientY).target;
+      if (target.kind === 'float') {
+        const f = editor.floatRect(id);
         editor.setPanelFloatRect(id, { ...f, x: e.clientX - 60, y: e.clientY - 12 });
         editor.setPanelFloat(id);
+      } else if (target.kind === 'region-empty') {
+        editor.movePanel(id, target.region);
       } else {
-        editor.movePanel(id, target);
+        editor.movePanel(id, target.region, target);
       }
     }
-    editor.dropZone = null;
+    editor.dropTarget = null;
+    editor.dropRect = null;
     dragMoved = false;
   }
 
@@ -105,12 +107,43 @@
     return m;
   });
 
+  // Load custom brush heads from the brush-heads folder (需求7) and build a small
+  // thumbnail data-URL for each so the dropdown can preview them. Exposed so the
+  // Preferences dialog can refresh after the user drops in new PNGs.
+  async function loadBrushHeads() {
+    try {
+      const heads = await invoke<{ name: string; width: number; height: number; data: number[] }[]>('list_brush_heads');
+      editor.brushHeads = heads.map(h => {
+        const data = new Uint8Array(h.data);
+        // Thumbnail: white shape on transparent, so it reads on the dark dropdown.
+        const oc = new OffscreenCanvas(h.width, h.height);
+        const ctx = oc.getContext('2d')!;
+        const img = ctx.createImageData(h.width, h.height);
+        for (let i = 0; i < data.length; i++) {
+          img.data[i * 4] = 255; img.data[i * 4 + 1] = 255; img.data[i * 4 + 2] = 255;
+          img.data[i * 4 + 3] = data[i];
+        }
+        ctx.putImageData(img, 0, 0);
+        // toDataURL isn't on OffscreenCanvas; use a tiny HTMLCanvas instead.
+        const hc = document.createElement('canvas');
+        hc.width = h.width; hc.height = h.height;
+        hc.getContext('2d')!.putImageData(img, 0, 0);
+        return { name: h.name, w: h.width, h: h.height, data, thumb: hc.toDataURL() };
+      });
+    } catch (err) {
+      console.warn('Failed to load brush heads:', err);
+    }
+  }
+  editor.reloadBrushHeadsFn = loadBrushHeads;
+
   onMount(() => {
     let unlisten: (() => void) | undefined;
     startAiListener().then(fn => { unlisten = fn; });
     editor.loadKeybindings(defaultKeybindings());
     editor.loadSwatches(DEFAULT_SWATCHES);
     editor.loadLayout();
+    editor.loadPrefs();
+    editor.loadDocPresets();
     window.addEventListener('keydown', handleKeydown);
     document.addEventListener('pointermove', onDocPointerMove);
     document.addEventListener('pointerup', onDocPointerUp);
@@ -125,6 +158,8 @@
     }).catch(err => {
       console.warn('Failed to load system fonts:', err);
     });
+
+    loadBrushHeads();
 
     return () => {
       unlisten?.();
@@ -157,6 +192,24 @@
       if (e.key === 'Escape') { e.preventDefault(); editor.cancelCropFn?.(); return; }
     }
 
+    // Pending Bézier path: Enter confirms, Esc cancels (需求9).
+    if (editor.hasBezierPending) {
+      if (e.key === 'Enter') { e.preventDefault(); editor.confirmBezierFn?.(); return; }
+      if (e.key === 'Escape') { e.preventDefault(); editor.cancelBezierFn?.(); return; }
+    }
+
+    // Pending Ctrl+Shift curve stroke: Enter bakes, Esc cancels.
+    if (editor.hasCurvePending) {
+      if (e.key === 'Enter') { e.preventDefault(); editor.confirmCurveFn?.(); return; }
+      if (e.key === 'Escape') { e.preventDefault(); editor.cancelCurveFn?.(); return; }
+    }
+
+    // Delete / Backspace clears the selected pixels (or the whole active layer
+    // when nothing is selected). Only when a document is open and no modifier.
+    if ((e.key === 'Delete' || e.key === 'Backspace') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      if (editor.hasDocument) { e.preventDefault(); editor.deleteSelection(); return; }
+    }
+
     // Photoshop color keys: X swaps FG/BG, D resets to black/white. Only when
     // no modifier is held (Ctrl+D is deselect).
     if (!e.ctrlKey && !e.metaKey && !e.altKey) {
@@ -175,47 +228,66 @@
   }
 </script>
 
-<!-- Renders a docked panel's frame + its content, dispatched by id. -->
-{#snippet panelFrame(id: string)}
-  <Panel {id} title={PANEL_TITLES[id] ?? id} zone={editor.layout.panels[id].zone}>
-    {#if id === 'color'}<ColorPanel />
-    {:else if id === 'layers'}<LayerPanel />
-    {:else if id === 'console'}<CommandConsole />
-    {/if}
-  </Panel>
+<!-- Renders a panel's bare content by id (used inside docked tab bodies). -->
+{#snippet panelContent(id: string)}
+  {#if id === 'color'}<ColorPanel />
+  {:else if id === 'layers'}<LayerPanel />
+  {:else if id === 'console'}<CommandConsole />
+  {/if}
 {/snippet}
 
 <div class="app-layout">
   <MenuBar />
   <OptionsBar />
   <div class="main-area">
-    <DockZone zone="left" panel={panelFrame} />
+    <DockRegion region="left" panel={panelContent} />
     <Toolbar />
     <div class="canvas-area">
-      <Canvas />
+      {#if editor.hasDocument}
+        <Canvas />
+      {:else}
+        <div class="empty-state">
+          <img class="welcome-art" src={welcomeBg} alt="" draggable="false" />
+          <p class="empty-title">欢迎使用 Capix</p>
+          <p class="empty-hint">从「文件」菜单新建、打开图片或打开 .capix 文件</p>
+          <div class="empty-actions">
+            <button class="btn-confirm" onclick={() => editor.openDialog('new-document')}>新建…</button>
+            <button onclick={() => openImageDialog()}>打开图片…</button>
+            <button onclick={() => openCapixDialog()}>打开 .capix…</button>
+          </div>
+        </div>
+      {/if}
     </div>
-    <DockZone zone="right" panel={panelFrame} />
+    <DockRegion region="right" panel={panelContent} />
   </div>
 
-  <DockZone zone="bottom" panel={panelFrame} />
+  <DockRegion region="bottom" panel={panelContent} />
 
   <StatusBar />
 </div>
 
 <!-- Floating panels live outside the flex layout so they overlay the canvas. -->
 {#each editor.panelsInZone('floating') as id (id)}
-  {@render panelFrame(id)}
+  <Panel {id} title={PANEL_TITLES[id] ?? id} dragging={editor.dragPanelId === id}>
+    {@render panelContent(id)}
+  </Panel>
 {/each}
 
-<!-- Drop-zone highlight while dragging a panel titlebar. -->
-{#if editor.dragPanelId}
-  <div class="dock-overlay">
-    <div class="drop-zone left" class:active={editor.dropZone === 'left'}></div>
-    <div class="drop-zone right" class:active={editor.dropZone === 'right'}></div>
-    <div class="drop-zone bottom" class:active={editor.dropZone === 'bottom'}></div>
-  </div>
+<!-- Precise drop-target highlight while dragging a panel. -->
+{#if editor.dragPanelId && editor.dropRect}
+  <div class="drop-highlight"
+       style="left:{editor.dropRect.x}px; top:{editor.dropRect.y}px; width:{editor.dropRect.w}px; height:{editor.dropRect.h}px;"></div>
 {/if}
 
+{#if editor.dialog === 'new-document'}
+  <NewDocumentDialog onclose={() => editor.closeDialog()} />
+{/if}
+{#if editor.dialog === 'export'}
+  <ExportDialog onclose={() => editor.closeDialog()} />
+{/if}
+{#if editor.dialog === 'preferences'}
+  <PreferencesDialog onclose={() => editor.closeDialog()} />
+{/if}
 {#if editor.dialog === 'keybindings'}
   <KeybindingsDialog onclose={() => editor.closeDialog()} />
 {/if}
@@ -262,25 +334,44 @@
     overflow: hidden;
     background: #1a1a1a;
   }
-  /* Drop-zone highlight overlay while dragging a panel. */
-  .dock-overlay {
-    position: fixed;
+  .empty-state {
+    position: absolute;
     inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    color: var(--text-secondary);
+    user-select: none;
+  }
+  .welcome-art {
+    max-width: min(560px, 70%);
+    max-height: 55%;
+    object-fit: contain;
+    border-radius: 12px;
+    box-shadow: 0 8px 40px rgba(0, 0, 0, 0.45);
+    margin-bottom: 20px;
+    -webkit-user-drag: none;
+  }
+  .empty-title { font-size: 15px; color: var(--text-primary); margin: 0; }
+  .empty-hint { font-size: 12px; margin: 0; }
+  .empty-actions { display: flex; gap: 8px; margin-top: 14px; }
+  .empty-actions button {
+    padding: 6px 16px; border-radius: 4px; border: 1px solid var(--border);
+    background: var(--bg-tertiary); color: var(--text-primary); font-size: 13px; cursor: pointer;
+  }
+  .empty-actions button:hover { background: var(--bg-secondary); }
+  .empty-actions .btn-confirm { background: var(--accent); color: var(--text-active); border-color: var(--accent); }
+  /* Precise drop-target highlight while dragging a panel. */
+  .drop-highlight {
+    position: fixed;
     z-index: 500;
     pointer-events: none;
-  }
-  .drop-zone {
-    position: absolute;
-    background: transparent;
-    border: 2px dashed transparent;
-    transition: background 0.08s, border-color 0.08s;
-  }
-  .drop-zone.left { left: 0; top: 0; bottom: 0; width: 30%; }
-  .drop-zone.right { right: 0; top: 0; bottom: 0; width: 30%; }
-  .drop-zone.bottom { left: 0; right: 0; bottom: 0; height: 25%; }
-  .drop-zone.active {
     background: rgba(56, 139, 253, 0.28);
-    border-color: #388bfd;
+    border: 2px solid #388bfd;
+    border-radius: 3px;
+    transition: left 0.06s, top 0.06s, width 0.06s, height 0.06s;
   }
   .modal-backdrop {
     position: fixed;

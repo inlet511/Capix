@@ -10,17 +10,35 @@
     <NumberField label="硬度" unit="%" min={0} max={100} slider bind:value={editor.brushHardness} />
     <div class="divider"></div>
     <div class="option">
-      <label for="brush-type">笔头</label>
-      <select id="brush-type" class="select" bind:value={editor.brushType}>
-        <option value="round">圆形</option>
-        <option value="square">方形</option>
+      <label for="brush-head">笔头</label>
+      <select id="brush-head" class="select"
+              value={editor.brushHeadId || `proc:${editor.brushType}`}
+              onchange={(e) => {
+                const val = (e.currentTarget as HTMLSelectElement).value;
+                if (val.startsWith('proc:')) { editor.brushHeadId = ''; editor.brushType = val.slice(5) as 'round' | 'square'; }
+                else editor.brushHeadId = val;
+              }}>
+        <option value="proc:round">圆形</option>
+        <option value="proc:square">方形</option>
+        {#if editor.brushHeads.length > 0}
+          <optgroup label="自定义笔头">
+            {#each editor.brushHeads as bh}
+              <option value={bh.name}>{bh.name}</option>
+            {/each}
+          </optgroup>
+        {/if}
       </select>
+      {#if editor.brushHeadId}
+        {@const head = editor.brushHeads.find(b => b.name === editor.brushHeadId)}
+        {#if head}<img class="head-preview" src={head.thumb} alt={head.name} title={head.name} />{/if}
+      {/if}
     </div>
     <div class="divider"></div>
     <NumberField label="间距" unit="%" min={0} max={100} slider
       value={Math.round(editor.brushSpacing * 100)}
       onchange={(v) => editor.brushSpacing = v / 100} />
-    <span class="hint">间距 0 = 自动</span>
+    <div class="divider"></div>
+    <span class="hint">间距0=自动 · Shift点击画直线 · Ctrl+Shift点击拉曲线(拖手柄,回车确认)</span>
   {:else if editor.activeTool === 'pencil'}
     <NumberField label="直径" unit="px" min={1} max={500} slider bind:value={editor.brushSize} />
     <div class="divider"></div>
@@ -36,7 +54,7 @@
       value={Math.round(editor.brushSpacing * 100)}
       onchange={(v) => editor.brushSpacing = v / 100} />
     <div class="divider"></div>
-    <span class="hint">硬边像素铅笔，无抗锯齿</span>
+    <span class="hint">硬边像素铅笔无抗锯齿 · Shift点击画直线 · Ctrl+Shift点击拉曲线</span>
   {:else if editor.activeTool === 'move'}
     <span class="hint">拖拽移动当前图层（移出画布的部分会被裁掉）</span>
   {:else if editor.activeTool === 'bucket'}
@@ -92,8 +110,54 @@
       <button class="btn" onclick={() => editor.confirmCropFn?.()}>确认裁剪 (Enter)</button>
       <button class="btn" onclick={() => editor.cancelCropFn?.()}>取消 (Esc)</button>
     {:else}
+      <button class="btn" title="裁剪到所有非透明像素的最小范围"
+              onclick={() => editor.trimToContent()}>按内容裁切</button>
+      <div class="divider"></div>
       <span class="hint">拖出裁剪框后可拖动手柄调整，回车确认（不可撤销）</span>
     {/if}
+  {:else if editor.activeTool === 'shape'}
+    <div class="option">
+      <label for="shape-kind">形状</label>
+      <select id="shape-kind" class="select" bind:value={editor.shapeKind}>
+        <option value="line">直线</option>
+        <option value="rect">矩形</option>
+        <option value="roundRect">圆角矩形</option>
+        <option value="ellipse">椭圆/圆形</option>
+      </select>
+    </div>
+    <div class="divider"></div>
+    <label class="chk"><input type="checkbox" bind:checked={editor.shapeStroke} /> 描边</label>
+    <NumberField label="粗细" unit="px" min={1} max={200} bind:value={editor.shapeStrokeWidth} />
+    <div class="option">
+      <label for="shape-linestyle">线型</label>
+      <select id="shape-linestyle" class="select" bind:value={editor.shapeLineStyle}>
+        <option value="solid">实线</option>
+        <option value="dashed">虚线</option>
+        <option value="dotted">点线</option>
+      </select>
+    </div>
+    {#if editor.shapeKind !== 'line'}
+      <div class="divider"></div>
+      <label class="chk"><input type="checkbox" bind:checked={editor.shapeFill} /> 填充</label>
+    {/if}
+    {#if editor.shapeKind === 'roundRect'}
+      <div class="divider"></div>
+      <NumberField label="圆角" unit="px" min={0} max={500} bind:value={editor.shapeRadius} />
+    {/if}
+    <div class="divider"></div>
+    <span class="hint">拖拽绘制 · 描边=前景色 填充=背景色 · Shift 等比</span>
+  {:else if editor.activeTool === 'curve'}
+    <NumberField label="粗细" unit="px" min={1} max={200} bind:value={editor.curveWidth} />
+    <div class="option">
+      <label for="curve-linestyle">线型</label>
+      <select id="curve-linestyle" class="select" bind:value={editor.curveLineStyle}>
+        <option value="solid">实线</option>
+        <option value="dashed">虚线</option>
+        <option value="dotted">点线</option>
+      </select>
+    </div>
+    <div class="divider"></div>
+    <span class="hint">点击落点，拖动控制曲率；双击/回车完成，Esc 取消</span>
   {:else if editor.activeTool === 'text'}
     <div class="option">
       <label for="text-font">字体</label>
@@ -189,5 +253,14 @@
     color: var(--text-secondary);
     font-size: 11px;
     text-transform: capitalize;
+  }
+  .chk {
+    display: inline-flex; align-items: center; gap: 4px;
+    color: var(--text-secondary); font-size: 11px; cursor: pointer; white-space: nowrap;
+  }
+  .head-preview {
+    width: 22px; height: 22px; margin-left: 4px;
+    background: repeating-conic-gradient(#333 0% 25%, #444 0% 50%) 50% / 8px 8px;
+    border: 1px solid var(--border); border-radius: 3px; object-fit: contain;
   }
 </style>

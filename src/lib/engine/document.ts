@@ -6,6 +6,12 @@ export interface Layer {
   opacity: number; // 0-1
   blendMode: BlendMode;
   pixels: ImageData | null;
+  // Off-canvas source cache (需求5): the full imported image and where its
+  // top-left sits in current document coordinates (x/y may be negative or beyond
+  // the canvas). Only the on-canvas portion lives in `pixels`; when the canvas
+  // grows or is cropped outward, previously-clipped content is re-blitted from
+  // here. It's a rebuildable cache — not persisted to .capix.
+  source?: { data: Uint8ClampedArray; w: number; h: number; x: number; y: number } | null;
 }
 
 export type BlendMode =

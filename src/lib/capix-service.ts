@@ -49,12 +49,14 @@ export async function saveCapix(path: string): Promise<void> {
     activeLayerId: doc.activeLayerId,
     layers,
   });
+  editor.currentPath = path;
   editor.dirty = false;
 }
 
 // Load a .capix file and replace the current document with it.
 export async function openCapix(path: string): Promise<void> {
   const payload = await invoke<CapixDocPayload>('load_capix', { path });
+  editor.currentPath = path;
   const layers: Layer[] = payload.layers.map(pl => {
     const layer = createLayerFromPixels(
       payload.width, payload.height,
@@ -86,6 +88,12 @@ export async function saveCapixDialog(): Promise<void> {
     const p = path.toLowerCase().endsWith('.capix') ? path : `${path}.capix`;
     await saveCapix(p);
   }
+}
+
+// Save to the current path if known, else fall back to Save-As (需求3).
+export async function saveCapixCurrent(): Promise<void> {
+  if (editor.currentPath) await saveCapix(editor.currentPath);
+  else await saveCapixDialog();
 }
 
 // Prompt for a .capix file and open it (replacing the current document).

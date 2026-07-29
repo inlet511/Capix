@@ -1,9 +1,18 @@
 <script lang="ts">
   import { runCommand, getCommands, type CommandInfo } from '../engine/commands';
   import { parseCommandLine } from '../engine/parse-command';
+  import { logs } from '../stores/logs.svelte';
 
-  type Tab = 'console' | 'reference';
+  type Tab = 'console' | 'reference' | 'log';
   let tab = $state<Tab>('console');
+
+  let logEnd = $state<HTMLDivElement | undefined>();
+  // Auto-scroll the log view to the newest entry when it grows.
+  $effect(() => {
+    if (tab === 'log' && logs.entries.length) {
+      queueMicrotask(() => logEnd?.scrollIntoView({ block: 'end' }));
+    }
+  });
 
   const commands: CommandInfo[] = getCommands();
 
@@ -111,9 +120,12 @@
   <div class="tabs">
     <button class:active={tab === 'console'} onclick={() => (tab = 'console')}>控制台</button>
     <button class:active={tab === 'reference'} onclick={() => (tab = 'reference')}>命令参考</button>
+    <button class:active={tab === 'log'} onclick={() => (tab = 'log')}>日志</button>
     <span class="spacer"></span>
     {#if tab === 'console'}
       <button class="ghost" onclick={clearLog} title="清空输出">清空</button>
+    {:else if tab === 'log'}
+      <button class="ghost" onclick={() => logs.clear()} title="清空日志">清空</button>
     {/if}
   </div>
 
@@ -140,7 +152,7 @@
         autocomplete="off" />
       <button class="run" onclick={submit}>执行</button>
     </div>
-  {:else}
+  {:else if tab === 'reference'}
     <div class="reference">
       <input class="filter" bind:value={filter} placeholder="筛选命令…" spellcheck="false" />
       <div class="cmd-list">
@@ -171,6 +183,19 @@
           <div class="empty">没有匹配的命令。</div>
         {/if}
       </div>
+    </div>
+  {:else}
+    <div class="log">
+      {#if !logs.entries.length}
+        <div class="empty">运行日志为空。HTTP 服务启动信息和 AI 命令调用会显示在这里。</div>
+      {/if}
+      {#each logs.entries as e}
+        <div class="log-line {e.level}">
+          <span class="ts">{e.time}</span>
+          <span class="msg">{e.text}</span>
+        </div>
+      {/each}
+      <div bind:this={logEnd}></div>
     </div>
   {/if}
 </div>
@@ -229,6 +254,20 @@
     color: var(--text-primary);
   }
   .result.err { color: #ff7a7a; }
+
+  .log-line {
+    display: flex;
+    gap: 8px;
+    padding: 1px 0;
+    font-family: ui-monospace, 'Cascadia Code', Consolas, monospace;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .log-line .ts { color: var(--text-secondary); flex: none; }
+  .log-line .msg { color: var(--text-primary); }
+  .log-line.ok .msg { color: #7ee787; }
+  .log-line.error .msg { color: #ff7a7a; }
 
   .prompt {
     display: flex;

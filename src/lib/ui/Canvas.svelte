@@ -2,7 +2,8 @@
   import { onMount, tick } from 'svelte';
   import { editor } from '../stores/editor.svelte';
   import { Renderer } from '../canvas/renderer';
-  import { StrokeSession, hexToRgb, bucketFill, solidFill } from '../engine';
+  import { StrokeSession, hexToRgb, bucketFill, solidFill, type StrokeOptions } from '../engine';
+  import { rasterizeShape, rasterizeBezier, type ShapeStyle } from '../engine/shapes';
   import { shiftPixels, liftSelection, pasteFloat } from '../engine/transform';
   import { rasterizeText, blitText } from '../engine/text';
   import {
@@ -26,6 +27,46 @@
 
   // Marquee drag state (document coords).
   let marquee: { x0: number; y0: number; x1: number; y1: number } | null = null;
+
+  // Shape tool rubber-band drag (document coords); shiftKey = constrain.
+  let shapeDrag: { x0: number; y0: number; x1: number; y1: number; shift: boolean } | null = null;
+
+  // Last committed brush/pencil/eraser endpoint (document coords), for the PS
+  // Shift-click straight-line-from-last-point behavior. Reset when the tool
+  // changes or a fresh freehand stroke starts elsewhere.
+  let lastPaint: { x: number; y: number } | null = null;
+
+  // Pending Ctrl+Shift curve stroke (需求：曲线笔触). Two anchors + a draggable
+  // control point; the brush stroke is rasterized along the quadratic Bézier on
+  // release/confirm. `phase`: 'await-end' after the start point is set and we're
+  // waiting for the Ctrl+Shift end click; 'adjust' once both ends exist and the
+  // midpoint control handle can be dragged. $state so the DOM handle + App's
+  // Enter/Esc hooks react.
+  let curve = $state<{
+    x0: number; y0: number; x1: number; y1: number;
+    cx: number; cy: number;          // control point (starts at the midpoint)
+    phase: 'adjust';
+  } | null>(null);
+  let curveDragging = false;          // dragging the control handle
+  $effect(() => { editor.hasCurvePending = !!curve; });
+  // Leaving the paint tools with a pending curve bakes it (like confirming).
+  $effect(() => {
+    const paint = editor.activeTool === 'brush' || editor.activeTool === 'eraser' || editor.activeTool === 'pencil';
+    if (!paint) { if (curve) confirmCurve(); lastPaint = null; }
+  });
+
+  // Bézier curve tool. Anchors placed by click; each anchor has symmetric
+  // control handles (out = anchor+h, in = anchor-h) built while dragging. The
+  // path is committed on double-click / Enter, cancelled on Esc. $state so the
+  // DOM handles + OptionsBar react.
+  let bezier = $state<{ ax: number; ay: number; hx: number; hy: number }[] | null>(null);
+  let bezierDrag = false;   // true while dragging out a handle for the last anchor
+  // Mirror pending-bezier state to the store so App's Enter/Esc handler works.
+  $effect(() => { editor.hasBezierPending = !!bezier && bezier.length > 0; });
+  // Leaving the curve tool with an unfinished path commits it (like clicking away).
+  $effect(() => {
+    if (editor.activeTool !== 'curve' && bezier && bezier.length > 0) confirmBezier();
+  });
 
   // Lasso freehand path (flat [x0,y0,x1,y1,...] in document coords).
   let lasso: number[] | null = null;
@@ -99,6 +140,10 @@
     editor.confirmTextFloatFn = confirmTextFloat;
     editor.confirmCropFn = confirmCrop;
     editor.cancelCropFn  = cancelCrop;
+    editor.confirmBezierFn = confirmBezier;
+    editor.cancelBezierFn  = cancelBezier;
+    editor.confirmCurveFn = confirmCurve;
+    editor.cancelCurveFn  = cancelCurve;
     editor.beginTextFn = (x, y, w, h) => {
       textEntry = { docX: x, docY: y, docW: w || 200, docH: h || 60, boxed: !!(w && h), value: '' };
       editor.activeTool = 'text';
@@ -250,6 +295,81 @@
       ctx.lineDashOffset = 4;
       ctx.stroke();
       ctx.setLineDash([]);
+    }
+
+    // Live shape preview while dragging (需求8).
+    if (shapeDrag) {
+      const sd = constrainShape(shapeDrag);
+      const a = docToScreen(sd.x0, sd.y0, vw, vh);
+      const b = docToScreen(sd.x1, sd.y1, vw, vh);
+      const x = Math.min(a.x, b.x), y = Math.min(a.y, b.y);
+      const w = Math.abs(b.x - a.x), h = Math.abs(b.y - a.y);
+      ctx.save();
+      ctx.lineWidth = 1;
+      const drawPath = () => {
+        ctx.beginPath();
+        if (editor.shapeKind === 'line') { ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); }
+        else if (editor.shapeKind === 'ellipse') ctx.ellipse(x + w / 2, y + h / 2, w / 2, h / 2, 0, 0, Math.PI * 2);
+        else if (editor.shapeKind === 'roundRect') {
+          const r = Math.min(editor.shapeRadius * editor.zoom, w / 2, h / 2);
+          ctx.roundRect(x, y, w, h, r);
+        } else ctx.rect(x, y, w, h);
+      };
+      ctx.strokeStyle = 'rgba(0,0,0,0.6)'; ctx.lineWidth = 3; drawPath(); ctx.stroke();
+      ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 1; drawPath(); ctx.stroke();
+      ctx.restore();
+    }
+
+    // Bézier path preview + control handles (需求9).
+    if (bezier && bezier.length > 0) {
+      const scr = bezier.map(p => ({
+        a: docToScreen(p.ax, p.ay, vw, vh),
+        out: docToScreen(p.ax + p.hx, p.ay + p.hy, vw, vh),
+        in: docToScreen(p.ax - p.hx, p.ay - p.hy, vw, vh),
+      }));
+      // Curve through anchors using each anchor's out/in handles.
+      const drawCurve = () => {
+        ctx.beginPath();
+        ctx.moveTo(scr[0].a.x, scr[0].a.y);
+        for (let i = 0; i + 1 < scr.length; i++) {
+          ctx.bezierCurveTo(scr[i].out.x, scr[i].out.y, scr[i + 1].in.x, scr[i + 1].in.y, scr[i + 1].a.x, scr[i + 1].a.y);
+        }
+      };
+      ctx.save();
+      ctx.strokeStyle = 'rgba(0,0,0,0.6)'; ctx.lineWidth = 3; drawCurve(); ctx.stroke();
+      ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 1; drawCurve(); ctx.stroke();
+      // Handle lines + dots.
+      ctx.strokeStyle = 'rgba(56,139,253,0.9)'; ctx.fillStyle = '#388bfd'; ctx.lineWidth = 1;
+      for (const s of scr) {
+        ctx.beginPath(); ctx.moveTo(s.in.x, s.in.y); ctx.lineTo(s.out.x, s.out.y); ctx.stroke();
+        for (const pt of [s.a, s.in, s.out]) {
+          ctx.beginPath(); ctx.arc(pt.x, pt.y, 3, 0, Math.PI * 2); ctx.fill();
+        }
+      }
+      ctx.restore();
+    }
+
+    // Ctrl+Shift curve-stroke preview: quadratic through (x0,y0)-control-(x1,y1),
+    // with a draggable control handle and dashed guide lines to the endpoints.
+    if (curve) {
+      const a = docToScreen(curve.x0, curve.y0, vw, vh);
+      const b = docToScreen(curve.x1, curve.y1, vw, vh);
+      const c = docToScreen(curve.cx, curve.cy, vw, vh);
+      const draw = () => { ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.quadraticCurveTo(c.x, c.y, b.x, b.y); };
+      ctx.save();
+      // The curve path (halo + white) to preview where the stroke lands.
+      ctx.strokeStyle = 'rgba(0,0,0,0.6)'; ctx.lineWidth = 3; draw(); ctx.stroke();
+      ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 1; draw(); ctx.stroke();
+      // Guide lines from the control point to each endpoint.
+      ctx.strokeStyle = 'rgba(56,139,253,0.7)'; ctx.lineWidth = 1; ctx.setLineDash([3, 3]);
+      ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(c.x, c.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+      ctx.setLineDash([]);
+      // Endpoint dots + the draggable control handle.
+      ctx.fillStyle = '#388bfd';
+      for (const pt of [a, b]) { ctx.beginPath(); ctx.arc(pt.x, pt.y, 3, 0, Math.PI * 2); ctx.fill(); }
+      ctx.beginPath(); ctx.arc(c.x, c.y, 6, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.arc(c.x, c.y, 6, 0, Math.PI * 2); ctx.stroke();
+      ctx.restore();
     }
 
     // Live lasso path preview while dragging.
@@ -669,6 +789,155 @@
     stroke.clearDirty();
   }
 
+  // Current brush/pencil/eraser options as a StrokeOptions object. Shared by the
+  // freehand stroke, the Shift straight-line, and the Ctrl+Shift curve so all
+  // three paint with identical dynamics.
+  function currentStrokeOptions(): StrokeOptions {
+    const pencil = editor.activeTool === 'pencil';
+    return {
+      size: editor.brushSize,
+      hardness: pencil ? 100 : editor.brushHardness,
+      color: hexToRgb(editor.foregroundColor),
+      mask: editor.selectionData,
+      erase: editor.activeTool === 'eraser',
+      brushType: pencil ? editor.pencilShape : editor.brushType,
+      spacing: editor.brushSpacing,
+      pencil,
+      opacity: editor.foregroundAlpha,
+      stamp: pencil ? null : editor.activeBrushStamp,
+    };
+  }
+
+  // Paint a full poly-line path (document points) as one committed, undoable
+  // stroke via a StrokeSession. Used by Shift-line and the curve bake.
+  function paintPath(points: { x: number; y: number }[]) {
+    const layer = editor.activeLayer;
+    if (!layer || !layer.pixels || layer.locked || points.length === 0) return;
+    editor.recordPixelEdit(editor.activeTool === 'eraser' ? '橡皮擦' : (editor.activeTool === 'pencil' ? '铅笔' : '画笔'), () => {
+      const s = new StrokeSession(layer.pixels!, editor.doc.width, editor.doc.height, currentStrokeOptions());
+      s.begin(points[0].x, points[0].y);
+      for (let i = 1; i < points.length; i++) s.to(points[i].x, points[i].y);
+      renderer.updateLayerTexture(layer.id, layer.pixels!);
+    }, layer);
+  }
+
+  // Sample a quadratic Bézier (p0, control, p1) into a dense poly-line so the
+  // brush dabs follow a smooth curve.
+  function sampleQuadratic(x0: number, y0: number, cx: number, cy: number, x1: number, y1: number): { x: number; y: number }[] {
+    const approx = Math.hypot(cx - x0, cy - y0) + Math.hypot(x1 - cx, y1 - cy);
+    const steps = Math.max(8, Math.min(512, Math.ceil(approx / 2)));
+    const pts: { x: number; y: number }[] = [];
+    for (let i = 0; i <= steps; i++) {
+      const t = i / steps, mt = 1 - t;
+      pts.push({
+        x: mt * mt * x0 + 2 * mt * t * cx + t * t * x1,
+        y: mt * mt * y0 + 2 * mt * t * cy + t * t * y1,
+      });
+    }
+    return pts;
+  }
+
+  // Bake the pending Ctrl+Shift curve into pixels and finish. The curve's end
+  // becomes the new lastPaint anchor so a following Shift-click chains from it.
+  function confirmCurve() {
+    const c = curve;
+    curve = null; curveDragging = false;
+    if (!c) return;
+    paintPath(sampleQuadratic(c.x0, c.y0, c.cx, c.cy, c.x1, c.y1));
+    lastPaint = { x: c.x1, y: c.y1 };
+  }
+  function cancelCurve() { curve = null; curveDragging = false; }
+
+  // Build the shape's stroke/fill style from the current tool options. Stroke
+  // uses foreground, fill uses background (需求8).
+  function shapeStyleFromOptions(): ShapeStyle {
+    return {
+      stroke: editor.shapeStroke,
+      strokeColor: hexToRgb(editor.foregroundColor),
+      strokeWidth: editor.shapeStrokeWidth,
+      strokeAlpha: editor.foregroundAlpha,
+      lineStyle: editor.shapeLineStyle,
+      fill: editor.shapeKind !== 'line' && editor.shapeFill,
+      fillColor: hexToRgb(editor.backgroundColor),
+      fillAlpha: editor.backgroundAlpha,
+      mask: editor.selectionData,
+    };
+  }
+
+  // Apply Shift-constrain: square/circle for box shapes, 45° snap for lines.
+  function constrainShape(sd: { x0: number; y0: number; x1: number; y1: number; shift: boolean }) {
+    if (!sd.shift) return sd;
+    if (editor.shapeKind === 'line') {
+      const dx = sd.x1 - sd.x0, dy = sd.y1 - sd.y0;
+      const ang = Math.round(Math.atan2(dy, dx) / (Math.PI / 4)) * (Math.PI / 4);
+      const len = Math.hypot(dx, dy);
+      return { ...sd, x1: sd.x0 + Math.cos(ang) * len, y1: sd.y0 + Math.sin(ang) * len };
+    }
+    const w = sd.x1 - sd.x0, h = sd.y1 - sd.y0;
+    const s = Math.max(Math.abs(w), Math.abs(h));
+    return { ...sd, x1: sd.x0 + Math.sign(w || 1) * s, y1: sd.y0 + Math.sign(h || 1) * s };
+  }
+
+  function commitShape(sd: { x0: number; y0: number; x1: number; y1: number; shift: boolean }) {
+    const layer = editor.activeLayer;
+    if (!layer || !layer.pixels || layer.locked) return;
+    const c = constrainShape(sd);
+    // Ignore a click with no drag.
+    if (Math.abs(c.x1 - c.x0) < 1 && Math.abs(c.y1 - c.y0) < 1) return;
+    editor.recordPixelEdit('形状', () => {
+      const dirty = rasterizeShape(layer.pixels!, editor.doc.width, editor.doc.height, {
+        kind: editor.shapeKind,
+        x0: c.x0, y0: c.y0, x1: c.x1, y1: c.y1,
+        radius: editor.shapeRadius,
+      }, shapeStyleFromOptions());
+      if (dirty) {
+        renderer.updateLayerTextureRegion(
+          layer.id, layer.pixels!,
+          dirty.minX, dirty.minY, dirty.maxX - dirty.minX + 1, dirty.maxY - dirty.minY + 1,
+        );
+      }
+    }, layer);
+  }
+
+  // Confirm the pending Bézier path: flatten anchors+handles into the poly-cubic
+  // control list and rasterize (需求9).
+  function confirmBezier() {
+    const b = bezier;
+    bezier = null; bezierDrag = false;
+    if (!b || b.length < 2) return;
+    const layer = editor.activeLayer;
+    if (!layer || !layer.pixels || layer.locked) return;
+    // Control list: for each segment i→i+1 use out-handle of i and in-handle of i+1.
+    const points: { x: number; y: number }[] = [{ x: b[0].ax, y: b[0].ay }];
+    for (let i = 0; i + 1 < b.length; i++) {
+      const a = b[i], n = b[i + 1];
+      points.push({ x: a.ax + a.hx, y: a.ay + a.hy });   // a out
+      points.push({ x: n.ax - n.hx, y: n.ay - n.hy });   // n in
+      points.push({ x: n.ax, y: n.ay });                 // n anchor
+    }
+    editor.recordPixelEdit('曲线', () => {
+      const dirty = rasterizeBezier(layer.pixels!, editor.doc.width, editor.doc.height,
+        { points }, {
+          stroke: true,
+          strokeColor: hexToRgb(editor.foregroundColor),
+          strokeWidth: editor.curveWidth,
+          strokeAlpha: editor.foregroundAlpha,
+          lineStyle: editor.curveLineStyle,
+          fill: false,
+          fillColor: hexToRgb(editor.backgroundColor),
+          mask: editor.selectionData,
+        });
+      if (dirty) {
+        renderer.updateLayerTextureRegion(
+          layer.id, layer.pixels!,
+          dirty.minX, dirty.minY, dirty.maxX - dirty.minX + 1, dirty.maxY - dirty.minY + 1,
+        );
+      }
+    }, layer);
+  }
+
+  function cancelBezier() { bezier = null; bezierDrag = false; }
+
   function handlePointerDown(e: PointerEvent) {
     const rect = containerEl.getBoundingClientRect();
     const sx = e.clientX - rect.left;
@@ -708,6 +977,27 @@
       canvasEl.setPointerCapture(e.pointerId);
       const p = screenToDoc(sx, sy);
       marquee = { x0: p.x, y0: p.y, x1: p.x, y1: p.y };
+      return;
+    }
+
+    if (e.button === 0 && editor.activeTool === 'shape') {
+      const layer = editor.activeLayer;
+      if (!layer || !layer.pixels || layer.locked) return;
+      canvasEl.setPointerCapture(e.pointerId);
+      const p = screenToDoc(sx, sy);
+      shapeDrag = { x0: p.x, y0: p.y, x1: p.x, y1: p.y, shift: e.shiftKey };
+      return;
+    }
+
+    if (e.button === 0 && editor.activeTool === 'curve') {
+      const layer = editor.activeLayer;
+      if (!layer || !layer.pixels || layer.locked) return;
+      canvasEl.setPointerCapture(e.pointerId);
+      const p = screenToDoc(sx, sy);
+      // Add a new anchor with zero-length handles; dragging shapes its curvature.
+      if (!bezier) bezier = [];
+      bezier = [...bezier, { ax: p.x, ay: p.y, hx: 0, hy: 0 }];
+      bezierDrag = true;
       return;
     }
 
@@ -792,21 +1082,46 @@
     if (e.button === 0 && (editor.activeTool === 'brush' || editor.activeTool === 'eraser' || editor.activeTool === 'pencil')) {
       const layer = editor.activeLayer;
       if (!layer || !layer.pixels || layer.locked) return;
+      const p = screenToDoc(sx, sy);
+
+      // --- Ctrl+Shift curve mode -----------------------------------------
+      // If a curve is already being adjusted, a press near the control handle
+      // grabs it; a press elsewhere confirms the current curve first.
+      if (curve) {
+        const h = docToScreen(curve.cx, curve.cy, editor.viewportW, editor.viewportH);
+        if (Math.hypot(sx - h.x, sy - h.y) <= 12) {
+          canvasEl.setPointerCapture(e.pointerId);
+          curveDragging = true;
+          return;
+        }
+        confirmCurve();
+        return;
+      }
+      // Ctrl+Shift + a known last point → start a curve between them, with the
+      // control point seeded at the midpoint so the handle is ready to drag.
+      if (e.ctrlKey && e.shiftKey && lastPaint) {
+        canvasEl.setPointerCapture(e.pointerId);
+        curve = {
+          x0: lastPaint.x, y0: lastPaint.y, x1: p.x, y1: p.y,
+          cx: (lastPaint.x + p.x) / 2, cy: (lastPaint.y + p.y) / 2,
+          phase: 'adjust',
+        };
+        curveDragging = true;   // let the user immediately drag from the end click
+        return;
+      }
+
+      // --- Shift straight-line from the last point (PS behavior) ----------
+      if (e.shiftKey && !e.ctrlKey && lastPaint) {
+        paintPath([{ x: lastPaint.x, y: lastPaint.y }, { x: p.x, y: p.y }]);
+        lastPaint = { x: p.x, y: p.y };
+        return;
+      }
+
+      // --- Normal freehand stroke ----------------------------------------
       canvasEl.setPointerCapture(e.pointerId);
       // Snapshot before the stroke starts; committed on pointer-up.
       editToken = editor.beginPixelEdit(layer);
-      const pencil = editor.activeTool === 'pencil';
-      stroke = new StrokeSession(layer.pixels, editor.doc.width, editor.doc.height, {
-        size: editor.brushSize,
-        hardness: pencil ? 100 : editor.brushHardness,
-        color: hexToRgb(editor.foregroundColor),
-        mask: editor.selectionData,
-        erase: editor.activeTool === 'eraser',
-        brushType: pencil ? editor.pencilShape : editor.brushType,
-        spacing: editor.brushSpacing,
-        pencil,
-      });
-      const p = screenToDoc(sx, sy);
+      stroke = new StrokeSession(layer.pixels, editor.doc.width, editor.doc.height, currentStrokeOptions());
       stroke.begin(p.x, p.y);
       flushStroke(layer.id);
     }
@@ -858,6 +1173,23 @@
       return;
     }
 
+    if (shapeDrag && editor.activeTool === 'shape') {
+      const p = screenToDoc(sx, sy);
+      shapeDrag.x1 = p.x;
+      shapeDrag.y1 = p.y;
+      shapeDrag.shift = e.shiftKey;
+      return;
+    }
+
+    if (bezierDrag && bezier && editor.activeTool === 'curve') {
+      const p = screenToDoc(sx, sy);
+      const a = bezier[bezier.length - 1];
+      a.hx = p.x - a.ax;
+      a.hy = p.y - a.ay;
+      bezier = [...bezier]; // trigger overlay/handles
+      return;
+    }
+
 
     if (lasso && editor.activeTool === 'lasso') {
       const p = screenToDoc(sx, sy);
@@ -869,6 +1201,13 @@
       const p = screenToDoc(sx, sy);
       crop.x1 = p.x;
       crop.y1 = p.y;
+      return;
+    }
+
+    // Dragging the curve control handle bends the pending curve live.
+    if (curveDragging && curve) {
+      const p = screenToDoc(sx, sy);
+      curve = { ...curve, cx: p.x, cy: p.y };
       return;
     }
 
@@ -942,6 +1281,17 @@
       }
     }
 
+    if (shapeDrag) {
+      const sd = shapeDrag;
+      shapeDrag = null;
+      commitShape(sd);
+    }
+
+    if (bezierDrag) {
+      // Finished dragging the current anchor's handle; keep collecting anchors.
+      bezierDrag = false;
+    }
+
     if (lasso) {
       const pts = lasso;
       lasso = null;
@@ -968,11 +1318,22 @@
       }
     }
 
+    // Finished dragging the curve control handle — stay in adjust mode so the
+    // user can re-drag it or confirm with Enter/click.
+    if (curveDragging) {
+      curveDragging = false;
+      canvasEl.releasePointerCapture(e.pointerId);
+      return;
+    }
+
     if (stroke) {
       const layer = editor.activeLayer;
       if (layer?.pixels) renderer.updateLayerTexture(layer.id, layer.pixels);
       stroke = null;
-      // Record the completed stroke as one undoable edit.
+      // Record the completed stroke as one undoable edit, and remember the end
+      // point so a later Shift-click draws a straight line from here (PS behavior).
+      const p = screenToDoc(sx, sy);
+      lastPaint = { x: p.x, y: p.y };
       editor.commitPixelEdit(editToken, editor.activeTool === 'eraser' ? '橡皮擦' : '画笔');
       editToken = null;
     }
@@ -987,6 +1348,7 @@
           onpointerdown={handlePointerDown}
           onpointermove={handlePointerMove}
           onpointerup={handlePointerUp}
+          ondblclick={() => { if (editor.activeTool === 'curve') confirmBezier(); }}
           onpointerleave={() => { cursorDoc = null; }}></canvas>
   <canvas class="overlay" bind:this={overlayEl}></canvas>
 

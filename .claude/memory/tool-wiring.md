@@ -75,4 +75,25 @@ Toolbar.svelte 的工具列表和 commands.ts 里 set_tool 的 enum 只是"声�
 - `App.svelte`：`{#snippet panelFrame(id)}` 按 id 分发 ColorPanel/LayerPanel/CommandConsole 到 `<Panel>`。main-area 结构 `[左DockZone][Toolbar][canvas][右DockZone]`，下方 `[底DockZone]` 跨行。浮动面板 `{#each panelsInZone('floating')}` 在 flex 外渲染。**拖放高亮**：`dragPanelId`/`dropTarget` 状态 + `hitZone(x,y)`（左右各 18%、底 22%、其余=浮动）；拖拽期显示 `.dock-overlay` 三个 `.drop-zone` 高亮，松手 `movePanel` 或 `setPanelFloat`。挂载 `editor.loadLayout()`。
 - `MenuBar` 视图菜单：颜色/图层/控制台显隐（`togglePanel`）+ 重置面板布局（`resetLayout`）。
 
-**注意**：布局纯 UI 交互（拖拽 + localStorage），无 HTTP 命令，需实机鼠标验证。Canvas viewport 靠 getBoundingClientRect 自动适应区域增减，无需改。
+**注意**：布局纯 UI 交互（拖拽 + localStorage），无 HTTP 命令，需实机鼠标验证。Canvas viewport 靠 getBoundingClientRect 自动适应区域增减，无需改。**已被后续「嵌套分割树」重构取代，见 [[panel-docking-tree]]。**
+
+## 2026-07 第二批扩展（问题.md 11 项，全部完成）
+
+- **数字控件箭头(问1)**：`NumberField.svelte` 原生 `type=number` spinner 用 `::-webkit-inner-spin-button{appearance:none}` 隐藏，换成自绘暗色 ▲▼ 双按钮（`.nf-steppers`，调用已有 `set(value±step)`）。
+- **新建/空状态(问2)**：store `doc` 初始改 1×1 占位 + `hasDocument=$state(false)`（**不再启动即建文档**，避免 null 化 9 处消费者）。`NewDocumentDialog.svelte`（常用尺寸预设 + `navigator.clipboard.read()` 探测剪贴板图片尺寸并可粘为背景 + 白/透明背景）。canvas-area 按 `hasDocument` 显示空状态占位（新建/打开按钮）。
+- **保存(问3)**：store `currentPath=$state`（在 `saveCapix`/`openCapix` 设置）；`capix-service.saveCapixCurrent()` 有路径直存否则转另存为。文件菜单「保存」。
+- **关闭文档(问4)**：`editor.closeDocument()` 释放纹理→回到 1×1 占位 + `hasDocument=false`。`doc-service.closeDocumentGuarded()` 复用 `guardUnsaved`（已导出）。
+- **导入图片+越界像素(问5)**：`Layer.source?={data,w,h,x,y}` 侧缓存整张原图（不进 .capix，可重建）。`openImageAsLayer` 不再撑大文档，裁剪可见部分但整图存 source。`resizeCanvasTo` 里 source 原点随裁剪反向平移 + `reblitSource()` 把进入画布的缓存内容回填（只填透明像素，保护已编辑像素）→ 向外裁剪/扩画布可重现越界内容。移动工具未改（仍烘焙裁切）。
+- **导出选项(问6)**：Rust `save_image_ex(path,w,h,pixels,options)` — JPEG 质量+背景拍平、PNG 颜色(rgba/rgb/gray)+压缩档、缩放(Lanczos3)。`ExportDialog.svelte` 按格式显示选项。`file-service.exportImageWith`。旧 `save_image`/`export_image` 命令保留。
+- **笔头扩展+首选项(问7)**：`StrokeOptions.stamp?={data,w,h}` 图像 alpha 笔头，`stampDab` 按 2r 包围盒最近邻采样覆盖度（覆盖 round/square）。Rust `commands/brushes.rs`：`list_brush_heads`（扫 exe 同级 `brushes/` 目录 PNG→luma×alpha 灰度掩码）、`brush_heads_dir`、`open_brush_heads_dir`（explorer）。`editor.brushHeads`（App onMount 加载+建缩略图 dataURL）/`brushHeadId`/`activeBrushStamp`。OptionsBar 笔头下拉含 optgroup 自定义笔头 + 缩略图预览。`PreferencesDialog.svelte`（常规/笔头/界面三类：默认新建尺寸、笔头目录打开+重扫、主题强调色）+ `editor.prefs`(localStorage `capix.prefs`)/`loadPrefs`/`applyAccent`(写 `--accent`)。编辑菜单「首选项」。
+- **基础图形(问8)+曲线(问9)**：`engine/shapes.ts` SDF 光栅化（线性光合成，仿 StrokeSession）——`rasterizeShape`(line/rect/roundRect/ellipse，描边+可选填充，dashed/dotted) + `rasterizeBezier`(自适应扁平化三次贝塞尔，控制点列 3n+1)。工具 `shape`/`curve`（Toolbar+enum+keybinding U/P+OptionsBar）。Canvas：shape 橡皮筋拖拽（Shift 约束正方/圆/45°），overlay 预览；curve 点击落锚点+拖出对称控制柄、overlay 画曲线+蓝色手柄、双击/回车确认(`hasBezierPending`+`confirmBezierFn` 仿 crop 钩子)/Esc 取消/切工具自动落。描边=前景填充=背景。命令 `draw_shape`/`draw_curve`。均 `recordPixelEdit` 可撤销。
+- **颜色面板增强(问10)**：`ColorPanel` 加 RGB 数字输入、HEX/RGB/RGBA 复制按钮(`navigator.clipboard.writeText`)、透明度滑块(`editor.foregroundAlpha`0-1，经 `StrokeOptions.opacity` 在 composite 乘入，笔刷/形状生效)、屏幕拾色器按钮用**原生 `EyeDropper` API**(WebView2 内置，全屏取色带放大镜，无需新依赖；无 API 时回退画布吸管)。
+- **自定义标题栏(问11)**：`tauri.conf.json` `decorations:false` + capabilities 加 `core:window:allow-{start-dragging,minimize,toggle-maximize,close}`。MenuBar 加 `data-tauri-drag-region` + 左侧 app 图标(`src/assets/app-icon.png` 从 icons/32x32 拷贝) + 右侧 min/max/close 按钮(`getCurrentWindow()`)。
+
+**验证局限**：多为指针/对话框交互，无 AI 命令且无截图 API，靠 `pnpm build` 类型检查 + Rust `cargo build` + 纯函数 tsx 单测(shapes/bezier 光栅化、越界缓存 reblit、布局树)覆盖，debug exe 启动确认无崩溃。draw_shape/draw_curve/save_image_ex 有 HTTP/invoke 命令可脚本化。
+
+## 2026-07 颜色面板整合 + 多色板组
+
+- **前景/背景色移入颜色面板**：原来在 Toolbar 底部（`type=color` 原生输入 + ⇄/◐），现删除，Toolbar 只剩工具按钮。前景/背景 swatch 现在 `ColorPanel` 顶部（`.fgbg`：叠放 button，前景点=打开屏幕拾色器 `startScreenPick`、背景点=设为前景，⇄ `swapColors` / ◐ `resetColors`）。
+- **去掉 A 行的 RGBA 复制按钮**（连带删 `rgbaStr` derived）；HEX/RGB 复制按钮保留。
+- **多色板组**：swatch 从单一扁平 `swatches:string[]` 改为 `swatchGroups:{name,colors}[]` + `activeSwatchGroup` 索引。`editor.swatches` 现为 getter（返回当前组 colors，消费方 ColorPanel 不变）。方法：`selectSwatchGroup/addSwatchGroup/renameSwatchGroup/removeSwatchGroup`（至少保留一组）、`addSwatch/removeSwatch` 作用于当前组。持久化键改 `capix.swatchGroups`，`loadSwatches` 会迁移旧 `capix.swatches` 扁平列表为「默认」组。ColorPanel 加 `.group-tabs`（点切换、双击 `window.prompt` 重命名、+ 新建、🗑 删除）。

@@ -1,19 +1,17 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
   import { editor } from '../stores/editor.svelte';
-  import type { DockZone } from '../engine/layout';
 
   interface Props {
     id: string;
     title: string;
-    zone: DockZone;                    // where this panel currently lives
+    dragging?: boolean;   // true while this floating panel is being dragged
     children: Snippet;
   }
 
-  let { id, title, zone, children }: Props = $props();
+  let { id, title, dragging = false, children }: Props = $props();
 
-  const floating = $derived(zone === 'floating');
-  const float = $derived(editor.layout.panels[id]?.float ?? { x: 100, y: 100, w: 240, h: 320 });
+  const float = $derived(editor.floatRect(id));
 
   const MIN = 160;
 
@@ -29,7 +27,8 @@
     editor.dragStartX = e.clientX;
     editor.dragStartY = e.clientY;
     editor.dragPanelId = id;
-    editor.dropZone = null;
+    editor.dropTarget = null;
+    editor.dropRect = null;
   }
 
   // ---- Floating resize (bottom-right corner) ----------------------------
@@ -52,40 +51,27 @@
     (e.target as HTMLElement).releasePointerCapture(e.pointerId);
   }
 
-  // ⧉ button: float a docked panel, or dock a floating one back to the right.
-  function toggleFloat() {
-    if (floating) editor.movePanel(id, 'right');
-    else editor.setPanelFloat(id);
-  }
+  // ⧉ button: dock this floating panel back to its last/right region.
+  function dockBack() { editor.movePanel(id, editor.layout.home[id] ?? 'right'); }
   function closePanel() { editor.hidePanel(id); }
 </script>
 
-{#if floating}
-  <div class="panel-frame floating"
-       style="left:{float.x}px; top:{float.y}px; width:{float.w}px; height:{float.h}px;">
-    <div class="titlebar" role="toolbar" tabindex="-1" onpointerdown={onTitleDown}>
-      <span class="title">{title}</span>
-      <div class="tb-actions">
-        <button class="tb-btn" title="停靠回去" onclick={toggleFloat}>⧉</button>
-        <button class="tb-btn" title="关闭" onclick={closePanel}>✕</button>
-      </div>
+<!-- Floating panels only. Docked panels are rendered by DockNode's tab groups.
+     While dragging, disable pointer-events so elementFromPoint hit-tests the
+     dock targets underneath rather than this panel itself. -->
+<div class="panel-frame floating" class:dragging
+     style="left:{float.x}px; top:{float.y}px; width:{float.w}px; height:{float.h}px;">
+  <div class="titlebar" role="toolbar" tabindex="-1" onpointerdown={onTitleDown}>
+    <span class="title">{title}</span>
+    <div class="tb-actions">
+      <button class="tb-btn" title="停靠回去" onclick={dockBack}>⧉</button>
+      <button class="tb-btn" title="关闭" onclick={closePanel}>✕</button>
     </div>
-    <div class="body">{@render children()}</div>
-    <div class="resize-corner" role="separator" aria-label="调整面板大小"
-         onpointerdown={startFloatResize} onpointermove={moveFloatResize} onpointerup={endFloatResize}></div>
   </div>
-{:else}
-  <div class="panel-frame docked">
-    <div class="titlebar" role="toolbar" tabindex="-1" onpointerdown={onTitleDown}>
-      <span class="title">{title}</span>
-      <div class="tb-actions">
-        <button class="tb-btn" title="分离为浮动面板" onclick={toggleFloat}>⧉</button>
-        <button class="tb-btn" title="关闭" onclick={closePanel}>✕</button>
-      </div>
-    </div>
-    <div class="body">{@render children()}</div>
-  </div>
-{/if}
+  <div class="body">{@render children()}</div>
+  <div class="resize-corner" role="separator" aria-label="调整面板大小"
+       onpointerdown={startFloatResize} onpointermove={moveFloatResize} onpointerup={endFloatResize}></div>
+</div>
 
 <style>
   .panel-frame {
@@ -94,8 +80,6 @@
     flex-direction: column;
     min-height: 0;
   }
-  /* Docked panels fill their slot in the DockZone (which stacks them). */
-  .docked { flex: 1 1 0; min-height: 0; }
   .floating {
     position: fixed;
     z-index: 200;
@@ -104,6 +88,8 @@
     box-shadow: 0 8px 28px rgba(0, 0, 0, 0.5);
     overflow: hidden;
   }
+  /* Let drop hit-testing see through the panel being dragged. */
+  .floating.dragging { pointer-events: none; opacity: 0.85; }
 
   .titlebar {
     display: flex;

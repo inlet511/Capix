@@ -5,6 +5,7 @@ import { StrokeSession, hexToRgb } from './stroke';
 import { bucketFill, solidFill } from './fill';
 import { shiftPixels, moveSelectedPixels } from './transform';
 import { rasterizeText, blitText } from './text';
+import { rasterizeShape, rasterizeBezier, type ShapeKind, type LineStyle } from './shapes';
 import * as adj from './adjustments';
 import { rasterizeRect, rasterizeEllipse, rasterizePolygon, magicWandSelect } from './selection';
 import { openImageAsLayer, openImageAsDocument, exportImage } from '../file-service';
@@ -95,7 +96,7 @@ def({
   params: {
     tool: { type: 'string', description: '工具 id', required: true,
       enum: ['move', 'marquee', 'lasso', 'wand', 'crop', 'eyedropper',
-             'brush', 'pencil', 'eraser', 'bucket', 'text', 'zoom'] },
+             'brush', 'pencil', 'eraser', 'bucket', 'shape', 'curve', 'text', 'zoom'] },
   },
   handler: ({ tool }) => { editor.activeTool = tool; return { tool }; },
 });
@@ -162,8 +163,9 @@ def({
     brushType: { type: 'string', description: '笔头形状', enum: ['round', 'square'] },
     spacing: { type: 'number', description: '间距（直径的比例 0-1，0=自动）' },
     pencil: { type: 'boolean', description: '铅笔模式（硬边无抗锯齿），默认 false' },
+    opacity: { type: 'number', description: '笔迹不透明度 0-1，默认当前前景不透明度' },
   },
-  handler: ({ points, size, hardness, color, erase = false, brushType, spacing, pencil = false }) => {
+  handler: ({ points, size, hardness, color, erase = false, brushType, spacing, pencil = false, opacity }) => {
     const layer = requireActiveLayer();
     if (!Array.isArray(points) || points.length === 0)
       throw new Error('points 必须是非空数组');
@@ -179,6 +181,7 @@ def({
           brushType: (brushType as 'round' | 'square') ?? editor.brushType,
           spacing: spacing ?? editor.brushSpacing,
           pencil: !!pencil,
+          opacity: opacity ?? editor.foregroundAlpha,
         },
       );
       stroke.begin(points[0].x, points[0].y);
@@ -186,6 +189,75 @@ def({
       bridge.uploadLayer(layer.id, layer.pixels!);
     }, layer);
     return { drawn: points.length, erase: !!erase, pencil: !!pencil };
+  },
+});
+
+def({
+  name: 'draw_shape',
+  description: '在激活图层绘制基础位图形状（直线/矩形/圆角矩形/椭圆）。可参数化描边与填充。描边默认前景色，填充默认背景色。',
+  params: {
+    kind: { type: 'string', description: '形状类型', required: true, enum: ['line', 'rect', 'roundRect', 'ellipse'] },
+    x0: { type: 'number', description: '包围盒左上 x', required: true },
+    y0: { type: 'number', description: '包围盒左上 y', required: true },
+    x1: { type: 'number', description: '包围盒右下 x', required: true },
+    y1: { type: 'number', description: '包围盒右下 y', required: true },
+    radius: { type: 'number', description: '圆角矩形圆角半径 px，默认 0' },
+    stroke: { type: 'boolean', description: '是否描边，默认 true' },
+    strokeColor: { type: 'string', description: '描边颜色十六进制，默认前景色' },
+    strokeWidth: { type: 'number', description: '描边粗细 px，默认 3' },
+    lineStyle: { type: 'string', description: '线型', enum: ['solid', 'dashed', 'dotted'] },
+    fill: { type: 'boolean', description: '是否填充，默认 false' },
+    fillColor: { type: 'string', description: '填充颜色十六进制，默认背景色' },
+  },
+  handler: ({ kind, x0, y0, x1, y1, radius, stroke = true, strokeColor, strokeWidth, lineStyle, fill = false, fillColor }) => {
+    const layer = requireActiveLayer();
+    editor.recordPixelEdit('形状', () => {
+      const dirty = rasterizeShape(layer.pixels!, editor.doc.width, editor.doc.height,
+        { kind: kind as ShapeKind, x0, y0, x1, y1, radius },
+        {
+          stroke: !!stroke,
+          strokeColor: hexToRgb(strokeColor ?? editor.foregroundColor),
+          strokeWidth: strokeWidth ?? 3,
+          lineStyle: (lineStyle as LineStyle) ?? 'solid',
+          fill: kind !== 'line' && !!fill,
+          fillColor: hexToRgb(fillColor ?? editor.backgroundColor),
+          mask: editor.selectionData,
+        });
+      if (dirty) bridge.uploadLayer(layer.id, layer.pixels!);
+    }, layer);
+    return { kind };
+  },
+});
+
+def({
+  name: 'draw_curve',
+  description: '在激活图层绘制贝塞尔曲线。points 是控制点列表：锚点,控制点,控制点,锚点,…（长度 3n+1），或仅两点画直线。默认前景色。',
+  params: {
+    points: { type: 'object', description: '控制点数组 [{x,y},...]（3n+1 个）', required: true },
+    color: { type: 'string', description: '十六进制颜色，默认前景色' },
+    width: { type: 'number', description: '粗细 px，默认 3' },
+    lineStyle: { type: 'string', description: '线型', enum: ['solid', 'dashed', 'dotted'] },
+    closed: { type: 'boolean', description: '是否闭合路径，默认 false' },
+  },
+  handler: ({ points, color, width, lineStyle, closed = false }) => {
+    const layer = requireActiveLayer();
+    if (!Array.isArray(points) || points.length < 2)
+      throw new Error('points 至少需要 2 个点');
+    editor.recordPixelEdit('曲线', () => {
+      const dirty = rasterizeBezier(layer.pixels!, editor.doc.width, editor.doc.height,
+        { points, closed: !!closed },
+        {
+          stroke: true,
+          strokeColor: hexToRgb(color ?? editor.foregroundColor),
+          strokeWidth: width ?? 3,
+          lineStyle: (lineStyle as LineStyle) ?? 'solid',
+          fill: false,
+          fillColor: hexToRgb(editor.foregroundColor),
+          mask: editor.selectionData,
+        });
+      if (dirty) bridge.uploadLayer(layer.id, layer.pixels!);
+    }, layer);
+    return { segments: Math.max(0, Math.floor((points.length - 1) / 3)) };
   },
 });
 
@@ -368,6 +440,13 @@ def({
   description: '反选。若当前无选区则等同于全选。',
   params: {},
   handler: () => { editor.invertSelection(); return { hasSelection: editor.hasSelection }; },
+});
+
+def({
+  name: 'delete_selection',
+  description: '删除（清为透明）激活图层上选区内的像素；无选区则清空整个图层。可撤销。',
+  params: {},
+  handler: () => { editor.deleteSelection(); return { ok: true }; },
 });
 
 def({
@@ -569,6 +648,17 @@ def({
   handler: ({ x, y, width, height }) => {
     if (width < 1 || height < 1) throw new Error('裁剪尺寸必须为正');
     return editor.cropDocument(x, y, width, height);
+  },
+});
+
+def({
+  name: 'trim_to_content',
+  description: '按内容裁切：将画布裁剪到所有可见图层非透明像素的最小外接矩形。整个画布透明时不操作。不可撤销，清除选区。',
+  params: {},
+  handler: () => {
+    const r = editor.trimToContent();
+    if (!r) throw new Error('画布没有可见像素，无法按内容裁切');
+    return r;
   },
 });
 

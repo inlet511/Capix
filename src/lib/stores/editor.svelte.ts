@@ -9,7 +9,10 @@ import {
 } from '../engine/transform';
 import { createDocumentFromLayer } from '../engine/document';
 import {
-  type LayoutState, type DockZone, defaultLayout, mergeLayout,
+  type LayoutState, type DockZone, type RegionId, type DockNode, type SplitNode, type Edge,
+  type DropTarget,
+  defaultLayout, mergeLayout, cloneTree, collectPanelIds, findLeafOf, findNode,
+  removePanelFromTree, normalizeSizes, nextNid, firstLeafNid,
 } from '../engine/layout';
 import { bridge } from '../bridge';
 import {
@@ -17,8 +20,37 @@ import {
   shift as maskShift, type SelectionMask,
 } from '../engine/selection';
 
+// Re-blit a layer's off-canvas source cache into the canvas region it now
+// covers, filling only pixels that are still transparent so on-canvas edits are
+// preserved (需求5). `src.x/y` is the image's top-left in current doc coords.
+function reblitSource(
+  pixels: ImageData, dstW: number, dstH: number,
+  src: { data: Uint8ClampedArray; w: number; h: number; x: number; y: number },
+) {
+  const d = pixels.data;
+  for (let sy = 0; sy < src.h; sy++) {
+    const dy = sy + src.y;
+    if (dy < 0 || dy >= dstH) continue;
+    for (let sx = 0; sx < src.w; sx++) {
+      const dx = sx + src.x;
+      if (dx < 0 || dx >= dstW) continue;
+      const di = (dy * dstW + dx) * 4;
+      if (d[di + 3] !== 0) continue; // keep existing (edited) pixels
+      const si = (sy * src.w + sx) * 4;
+      d[di] = src.data[si]; d[di + 1] = src.data[si + 1]; d[di + 2] = src.data[si + 2]; d[di + 3] = src.data[si + 3];
+    }
+  }
+}
+
 class EditorState {
-  doc = $state<Document>(createDocument(1920, 1080));
+  // doc always holds a valid Document (a 1×1 placeholder when nothing is open)
+  // so the ~9 consumers never null-check. `hasDocument` is the real "is a file
+  // open" flag; the canvas UI gates on it (需求2/4). Launch = no document.
+  doc = $state<Document>(createDocument(1, 1));
+  hasDocument = $state(false);
+  // Filesystem path of the currently-open .capix (for plain Save; null = never
+  // saved, so Save falls back to Save-As). 需求3.
+  currentPath = $state<string | null>(null);
   history = new HistoryManager();
   zoom = $state(1);
   panX = $state(0);
@@ -26,6 +58,9 @@ class EditorState {
   activeTool = $state<string>('brush');
   foregroundColor = $state('#000000');
   backgroundColor = $state('#ffffff');
+  // Alpha/opacity for foreground/background (0..1), used by brush + shapes (需求10).
+  foregroundAlpha = $state(1);
+  backgroundAlpha = $state(1);
   brushSize = $state(10);
   brushHardness = $state(100);
 
@@ -47,6 +82,18 @@ class EditorState {
   textSize = $state(48);
   systemFonts = $state<{ label: string; family: string }[]>([]);
 
+  // Shape tool options (需求8). Stroke uses foreground, fill uses background.
+  shapeKind = $state<'line' | 'rect' | 'roundRect' | 'ellipse'>('rect');
+  shapeStroke = $state(true);
+  shapeFill = $state(false);
+  shapeStrokeWidth = $state(3);
+  shapeRadius = $state(16);          // roundRect corner radius
+  shapeLineStyle = $state<'solid' | 'dashed' | 'dotted'>('solid');
+
+  // Bézier curve tool options (需求9).
+  curveWidth = $state(3);
+  curveLineStyle = $state<'solid' | 'dashed' | 'dotted'>('solid');
+
   // Live move-tool drag offset for the active layer, in document pixels. The
   // render loop reads this each frame to translate the layer on the GPU; on
   // pointer-up it's baked into the layer's pixels and reset to zero. Which
@@ -61,11 +108,13 @@ class EditorState {
   layout = $state<LayoutState>(defaultLayout());
 
   // Panel drag-and-drop state (managed by App's document-level listeners). When
-  // dragPanelId is set, a panel titlebar is being dragged; dropZone is the zone
-  // the cursor is currently over (highlighted). Panel only sets dragPanelId on
-  // pointerdown; App drives the rest.
+  // dragPanelId is set, a panel tab/titlebar is being dragged; dropTarget is the
+  // structured landing spot under the cursor and dropRect is its preview
+  // geometry. Panel/DockNode only set dragPanelId on pointerdown; App drives the
+  // rest via computeDropTarget (see engine/dock-hit.ts).
   dragPanelId = $state<string | null>(null);
-  dropZone = $state<DockZone | null>(null);
+  dropTarget = $state<DropTarget | null>(null);
+  dropRect = $state<{ x: number; y: number; w: number; h: number } | null>(null);
   dragStartX = 0;
   dragStartY = 0;
 
@@ -84,8 +133,78 @@ class EditorState {
   // Loaded from localStorage on construction, saved on every change.
   keybindings = $state<Record<string, string>>({});
 
-  // Color swatches (需求10). Persisted to localStorage.
-  swatches = $state<string[]>([]);
+  // Color swatches (需求10). Now organized into named groups so users can keep
+  // several palettes, not just one preset set. Persisted to localStorage
+  // 'capix.swatchGroups' (migrates the old flat 'capix.swatches' list).
+  swatchGroups = $state<{ name: string; colors: string[] }[]>([]);
+  activeSwatchGroup = $state(0);
+  // Colors of the currently-active group (read by the color panel).
+  get swatches(): string[] {
+    return this.swatchGroups[this.activeSwatchGroup]?.colors ?? [];
+  }
+
+  // User preferences (需求7). Persisted to localStorage 'capix.prefs'.
+  prefs = $state({
+    defaultDocW: 1920,
+    defaultDocH: 1080,
+    accent: '#388bfd',       // UI accent color (CSS var --accent)
+    brushSmoothing: false,   // reserved brush behavior toggle
+  });
+  loadPrefs() {
+    try {
+      const raw = localStorage.getItem('capix.prefs');
+      if (raw) this.prefs = { ...this.prefs, ...JSON.parse(raw) };
+    } catch { /* ignore */ }
+    this.applyAccent();
+  }
+  savePrefs() {
+    try { localStorage.setItem('capix.prefs', JSON.stringify(this.prefs)); } catch { /* ignore */ }
+    this.applyAccent();
+  }
+  // Push the accent preference into the CSS variable so the whole UI updates.
+  private applyAccent() {
+    try { document.documentElement.style.setProperty('--accent', this.prefs.accent); } catch { /* SSR guard */ }
+  }
+
+  // New-document size presets, user-manageable + persisted to localStorage
+  // 'capix.docPresets'. Note: sizes are in PIXELS only — the app has no DPI
+  // concept, so a label like "A4 300dpi" just documents how the pixel count was
+  // derived (8.27×11.69in × 300 = 2480×3508), it isn't stored as a resolution.
+  docPresets = $state<{ label: string; w: number; h: number }[]>([]);
+  private static DEFAULT_DOC_PRESETS = [
+    { label: '默认 1920×1080', w: 1920, h: 1080 },
+    { label: '正方形 1024×1024', w: 1024, h: 1024 },
+    { label: '正方形 512×512', w: 512, h: 512 },
+    { label: 'A4@300 2480×3508', w: 2480, h: 3508 },
+    { label: '手机壁纸 1080×1920', w: 1080, h: 1920 },
+    { label: '4K 3840×2160', w: 3840, h: 2160 },
+    { label: '网页横幅 1200×628', w: 1200, h: 628 },
+  ];
+  loadDocPresets() {
+    let saved: { label: string; w: number; h: number }[] | null = null;
+    try {
+      const raw = localStorage.getItem('capix.docPresets');
+      if (raw) saved = JSON.parse(raw);
+    } catch { /* ignore */ }
+    this.docPresets = saved ?? EditorState.DEFAULT_DOC_PRESETS.map(p => ({ ...p }));
+  }
+  private saveDocPresets() {
+    try { localStorage.setItem('capix.docPresets', JSON.stringify(this.docPresets)); } catch { /* ignore */ }
+  }
+  addDocPreset(label: string, w: number, h: number) {
+    const cw = Math.max(1, Math.round(w)), ch = Math.max(1, Math.round(h));
+    const name = label.trim() || `${cw}×${ch}`;
+    this.docPresets = [...this.docPresets, { label: name, w: cw, h: ch }];
+    this.saveDocPresets();
+  }
+  removeDocPreset(index: number) {
+    this.docPresets = this.docPresets.filter((_, i) => i !== index);
+    this.saveDocPresets();
+  }
+  resetDocPresets() {
+    this.docPresets = EditorState.DEFAULT_DOC_PRESETS.map(p => ({ ...p }));
+    this.saveDocPresets();
+  }
 
   // Swap foreground and background colors (X in PS).
   swapColors() {
@@ -99,24 +218,59 @@ class EditorState {
     this.backgroundColor = '#ffffff';
   }
   loadSwatches(defaults: string[]) {
-    let saved: string[] | null = null;
+    let saved: { name: string; colors: string[] }[] | null = null;
     try {
-      const raw = localStorage.getItem('capix.swatches');
+      const raw = localStorage.getItem('capix.swatchGroups');
       if (raw) saved = JSON.parse(raw);
     } catch { /* ignore */ }
-    this.swatches = saved ?? defaults;
+    if (!saved) {
+      // Migrate the old single flat swatch list, if present.
+      let legacy: string[] | null = null;
+      try {
+        const raw = localStorage.getItem('capix.swatches');
+        if (raw) legacy = JSON.parse(raw);
+      } catch { /* ignore */ }
+      saved = [{ name: '默认', colors: legacy ?? defaults }];
+    }
+    this.swatchGroups = saved.length ? saved : [{ name: '默认', colors: defaults }];
+    this.activeSwatchGroup = 0;
   }
+  private curGroup() { return this.swatchGroups[this.activeSwatchGroup]; }
   addSwatch(color: string) {
-    if (this.swatches.includes(color)) return;
-    this.swatches = [...this.swatches, color];
+    const g = this.curGroup();
+    if (!g || g.colors.includes(color)) return;
+    g.colors = [...g.colors, color];
     this.saveSwatches();
   }
   removeSwatch(color: string) {
-    this.swatches = this.swatches.filter(c => c !== color);
+    const g = this.curGroup();
+    if (!g) return;
+    g.colors = g.colors.filter(c => c !== color);
+    this.saveSwatches();
+  }
+  selectSwatchGroup(index: number) {
+    if (index >= 0 && index < this.swatchGroups.length) this.activeSwatchGroup = index;
+  }
+  addSwatchGroup(name?: string) {
+    const label = (name ?? '').trim() || `色板 ${this.swatchGroups.length + 1}`;
+    this.swatchGroups = [...this.swatchGroups, { name: label, colors: [] }];
+    this.activeSwatchGroup = this.swatchGroups.length - 1;
+    this.saveSwatches();
+  }
+  renameSwatchGroup(index: number, name: string) {
+    const g = this.swatchGroups[index];
+    if (!g) return;
+    g.name = name.trim() || g.name;
+    this.saveSwatches();
+  }
+  removeSwatchGroup(index: number) {
+    if (this.swatchGroups.length <= 1) return; // always keep at least one
+    this.swatchGroups = this.swatchGroups.filter((_, i) => i !== index);
+    if (this.activeSwatchGroup >= this.swatchGroups.length) this.activeSwatchGroup = this.swatchGroups.length - 1;
     this.saveSwatches();
   }
   private saveSwatches() {
-    try { localStorage.setItem('capix.swatches', JSON.stringify(this.swatches)); } catch { /* ignore */ }
+    try { localStorage.setItem('capix.swatchGroups', JSON.stringify(this.swatchGroups)); } catch { /* ignore */ }
   }
 
   // ---- Panel layout management ------------------------------------------
@@ -132,66 +286,206 @@ class EditorState {
     try { localStorage.setItem('capix.layout', JSON.stringify(this.layout)); } catch { /* ignore */ }
   }
 
-  // Panels currently in a docked zone, sorted by order.
-  panelsInZone(zone: DockZone): string[] {
-    return Object.values(this.layout.panels)
-      .filter(p => p.zone === zone)
-      .sort((a, b) => a.order - b.order)
-      .map(p => p.id);
+  // ---- Read helpers (read this.layout.* directly for $derived tracking) ----
+
+  regionRoot(region: RegionId): DockNode | null {
+    return this.layout.regions[region];
+  }
+  floatRect(id: string): { x: number; y: number; w: number; h: number } {
+    return this.layout.floats[id] ?? { x: 100, y: 100, w: 240, h: 320 };
   }
 
-  // Move a panel into a docked zone at the end (or given order). Reflows orders.
-  movePanel(id: string, zone: DockZone, order?: number) {
-    const panels = { ...this.layout.panels };
-    const p = panels[id];
-    if (!p) return;
-    const dest = this.panelsInZone(zone).filter(pid => pid !== id);
-    const insertAt = order ?? dest.length;
-    dest.splice(insertAt, 0, id);
-    panels[id] = { ...p, zone };
-    // Renumber the destination zone.
-    dest.forEach((pid, i) => { panels[pid] = { ...panels[pid], order: i }; });
-    this.layout = { ...this.layout, panels };
+  // Panel ids in a zone. Region zones collect from their tree (tab order);
+  // floating/hidden are flat lists.
+  panelsInZone(zone: DockZone): string[] {
+    if (zone === 'floating') return [...this.layout.floating];
+    if (zone === 'hidden') return [...this.layout.hidden];
+    return collectPanelIds(this.layout.regions[zone]);
+  }
+
+  isPanelVisible(id: string): boolean {
+    return !this.layout.hidden.includes(id);
+  }
+
+  // ---- Internal: which region currently holds a panel (or null). ----------
+  private regionOf(id: string): RegionId | null {
+    for (const r of ['left', 'right', 'bottom'] as RegionId[]) {
+      if (findLeafOf(this.layout.regions[r], id)) return r;
+    }
+    return null;
+  }
+
+  // Detach a panel from wherever it lives (region tree / floating / hidden),
+  // returning fresh regions + lists. Collapses emptied leaves/splits. Pure over
+  // the passed-in copies; caller commits the result.
+  private detach(id: string, regions: Record<RegionId, DockNode | null>, floating: string[], hidden: string[]) {
+    const fi = floating.indexOf(id); if (fi >= 0) floating.splice(fi, 1);
+    const hi = hidden.indexOf(id); if (hi >= 0) hidden.splice(hi, 1);
+    for (const r of ['left', 'right', 'bottom'] as RegionId[]) {
+      if (findLeafOf(regions[r], id)) {
+        regions[r] = removePanelFromTree(cloneTree(regions[r]), id);
+      }
+    }
+  }
+
+  // Move a panel into a docked region. `target` (from a drag drop) refines the
+  // spot: tab → merge into that leaf's tab-group; split/region-edge → split.
+  // No target (e.g. MenuBar "show in right") → first leaf as a new tab, or a
+  // new leaf if the region is empty.
+  movePanel(id: string, region: RegionId, target?: DropTarget) {
+    const regions = { ...this.layout.regions };
+    const floating = [...this.layout.floating];
+    const hidden = [...this.layout.hidden];
+    this.detach(id, regions, floating, hidden);
+
+    if (target?.kind === 'tab') {
+      regions[target.region] = this.insertTab(cloneTree(regions[target.region]), target.nid, id);
+    } else if (target?.kind === 'split') {
+      regions[target.region] = this.splitAtLeaf(cloneTree(regions[target.region]), target.nid, target.edge, id);
+    } else if (target?.kind === 'region-edge') {
+      regions[target.region] = this.splitRegion(cloneTree(regions[target.region]), target.edge, id);
+    } else {
+      // Plain dock: empty region → new leaf; else add as a tab on the first leaf.
+      const root = regions[region];
+      if (!root) regions[region] = { kind: 'tabs', nid: nextNid(), panels: [id], active: id };
+      else regions[region] = this.insertTab(cloneTree(root), firstLeafNid(root), id);
+    }
+
+    const home = { ...this.layout.home, [id]: region };
+    this.layout = { ...this.layout, regions, floating, hidden, home };
     this.saveLayout();
   }
 
+  // Insert panelId into the tab-group with the given nid; make it active.
+  private insertTab(root: DockNode | null, nid: string, panelId: string): DockNode | null {
+    const leaf = findNode(root, nid);
+    if (leaf && leaf.kind === 'tabs') {
+      if (!leaf.panels.includes(panelId)) leaf.panels.push(panelId);
+      leaf.active = panelId;
+      return root;
+    }
+    // Fallback: no such leaf → wrap as a new leaf beside the root.
+    return root ?? { kind: 'tabs', nid: nextNid(), panels: [panelId], active: panelId };
+  }
+
+  // Split the leaf `nid` along `edge`, inserting panelId as a new sibling leaf.
+  private splitAtLeaf(root: DockNode | null, nid: string, edge: Edge, panelId: string): DockNode | null {
+    const dir = edge === 'left' || edge === 'right' ? 'row' : 'col';
+    const before = edge === 'left' || edge === 'top';
+    const newLeaf: DockNode = { kind: 'tabs', nid: nextNid(), panels: [panelId], active: panelId };
+
+    const replace = (node: DockNode): DockNode => {
+      if (node.kind === 'tabs') {
+        const children = before ? [newLeaf, node] : [node, newLeaf];
+        return { kind: 'split', nid: nextNid(), dir, children, sizes: [0.5, 0.5] };
+      }
+      return node;
+    };
+
+    // Walk to the target leaf; if its parent split shares dir, splice adjacently.
+    const walk = (node: DockNode, parent: SplitNode | null): DockNode => {
+      if (node.nid === nid && node.kind === 'tabs') {
+        if (parent && parent.dir === dir) return node; // handled by parent below
+        return replace(node);
+      }
+      if (node.kind === 'split') {
+        // Same-dir parent: check for a direct child leaf match to splice in place.
+        const idx = node.children.findIndex(c => c.nid === nid && c.kind === 'tabs');
+        if (idx >= 0 && node.dir === dir) {
+          const insertAt = before ? idx : idx + 1;
+          node.children.splice(insertAt, 0, newLeaf);
+          const share = node.sizes[idx] / 2;
+          node.sizes[idx] = share;
+          node.sizes.splice(insertAt, 0, share);
+          node.sizes = normalizeSizes(node.sizes, node.children.length);
+          return node;
+        }
+        node.children = node.children.map(c => walk(c, node));
+        return node;
+      }
+      return node;
+    };
+
+    if (!root) return newLeaf;
+    if (root.nid === nid && root.kind === 'tabs') return replace(root);
+    return walk(root, null);
+  }
+
+  // Split the whole region along `edge`, wrapping the existing root.
+  private splitRegion(root: DockNode | null, edge: Edge, panelId: string): DockNode | null {
+    const newLeaf: DockNode = { kind: 'tabs', nid: nextNid(), panels: [panelId], active: panelId };
+    if (!root) return newLeaf;
+    const dir = edge === 'left' || edge === 'right' ? 'row' : 'col';
+    const before = edge === 'left' || edge === 'top';
+    // Same-dir root: splice into it instead of nesting.
+    if (root.kind === 'split' && root.dir === dir) {
+      if (before) { root.children.unshift(newLeaf); root.sizes.unshift(1 / (root.children.length)); }
+      else { root.children.push(newLeaf); root.sizes.push(1 / (root.children.length)); }
+      root.sizes = normalizeSizes(root.sizes, root.children.length);
+      return root;
+    }
+    const children = before ? [newLeaf, root] : [root, newLeaf];
+    return { kind: 'split', nid: nextNid(), dir, children, sizes: [0.5, 0.5] };
+  }
+
   setPanelFloat(id: string) {
-    const panels = { ...this.layout.panels };
-    const p = panels[id];
-    if (!p) return;
-    panels[id] = { ...p, zone: 'floating' };
-    this.layout = { ...this.layout, panels };
+    const regions = { ...this.layout.regions };
+    const floating = [...this.layout.floating];
+    const hidden = [...this.layout.hidden];
+    this.detach(id, regions, floating, hidden);
+    floating.push(id);
+    const floats = { ...this.layout.floats };
+    if (!floats[id]) floats[id] = this.floatRect(id);
+    this.layout = { ...this.layout, regions, floating, hidden, floats };
     this.saveLayout();
   }
 
   setPanelFloatRect(id: string, rect: { x: number; y: number; w: number; h: number }) {
-    const panels = { ...this.layout.panels };
-    const p = panels[id];
-    if (!p) return;
-    panels[id] = { ...p, float: rect };
-    this.layout = { ...this.layout, panels };
+    const floats = { ...this.layout.floats, [id]: rect };
+    this.layout = { ...this.layout, floats };
     this.saveLayout();
   }
 
   hidePanel(id: string) {
-    const panels = { ...this.layout.panels };
-    const p = panels[id];
-    if (!p) return;
-    panels[id] = { ...p, zone: 'hidden' };
-    this.layout = { ...this.layout, panels };
+    const regions = { ...this.layout.regions };
+    const floating = [...this.layout.floating];
+    const hidden = [...this.layout.hidden];
+    this.detach(id, regions, floating, hidden);
+    if (!hidden.includes(id)) hidden.push(id);
+    this.layout = { ...this.layout, regions, floating, hidden };
     this.saveLayout();
   }
 
-  // Toggle a panel: hide if visible, else show in its last/default docked zone.
-  togglePanel(id: string, defaultZone: DockZone = 'right') {
-    const p = this.layout.panels[id];
-    if (!p) return;
-    if (p.zone === 'hidden') this.movePanel(id, defaultZone);
-    else this.hidePanel(id);
+  // Toggle a panel: hide if visible, else show in its last/default docked region.
+  togglePanel(id: string, defaultZone: RegionId = 'right') {
+    if (this.isPanelVisible(id)) this.hidePanel(id);
+    else this.movePanel(id, this.layout.home[id] ?? defaultZone);
   }
 
-  isPanelVisible(id: string): boolean {
-    return this.layout.panels[id]?.zone !== 'hidden';
+  // Make panelId the active tab in leaf `nid`.
+  setActiveTab(nid: string, panelId: string) {
+    const region = (['left', 'right', 'bottom'] as RegionId[]).find(r => findNode(this.layout.regions[r], nid));
+    if (!region) return;
+    const root = cloneTree(this.layout.regions[region]);
+    const leaf = findNode(root, nid);
+    if (leaf && leaf.kind === 'tabs' && leaf.panels.includes(panelId)) {
+      leaf.active = panelId;
+      this.layout = { ...this.layout, regions: { ...this.layout.regions, [region]: root } };
+      this.saveLayout();
+    }
+  }
+
+  // Update a split node's child size fractions (from a splitter drag).
+  setSplitSizes(nid: string, sizes: number[]) {
+    const region = (['left', 'right', 'bottom'] as RegionId[]).find(r => findNode(this.layout.regions[r], nid));
+    if (!region) return;
+    const root = cloneTree(this.layout.regions[region]);
+    const node = findNode(root, nid);
+    if (node && node.kind === 'split') {
+      node.sizes = normalizeSizes(sizes, node.children.length);
+      this.layout = { ...this.layout, regions: { ...this.layout.regions, [region]: root } };
+      this.saveLayout();
+    }
   }
 
   setZoneSize(zone: 'left' | 'right' | 'bottom', px: number) {
@@ -203,6 +497,20 @@ class EditorState {
   resetLayout() {
     this.layout = defaultLayout();
     this.saveLayout();
+  }
+
+  // Custom image brush heads loaded from the brush-heads folder (需求7). Each has
+  // a name, dimensions, a coverage mask (0..255), and a data-URL thumbnail for
+  // the dropdown preview. brushHeadId '' = procedural (round/square); otherwise
+  // the selected head's name.
+  brushHeads = $state<{ name: string; w: number; h: number; data: Uint8Array; thumb: string }[]>([]);
+  brushHeadId = $state<string>('');
+  // Registered by App: re-scan the brush-heads folder (Preferences "refresh").
+  reloadBrushHeadsFn: (() => void) | null = null;
+  get activeBrushStamp(): { data: Uint8Array; w: number; h: number } | null {
+    if (!this.brushHeadId) return null;
+    const h = this.brushHeads.find(b => b.name === this.brushHeadId);
+    return h ? { data: h.data, w: h.w, h: h.h } : null;
   }
 
   // Pencil / brush head options (需求4, 需求6).
@@ -228,6 +536,18 @@ class EditorState {
   cropPendingSize = $state<{ w: number; h: number } | null>(null);
   confirmCropFn: (() => void) | null = null;
   cancelCropFn: (() => void) | null = null;
+
+  // Bézier curve tool: a path is being placed. App.svelte's Enter/Esc handler
+  // confirms/cancels via these callbacks (需求9).
+  hasBezierPending = $state(false);
+  confirmBezierFn: (() => void) | null = null;
+  cancelBezierFn: (() => void) | null = null;
+
+  // Ctrl+Shift curve stroke on the brush/pencil/eraser: a curved stroke path is
+  // being adjusted. App.svelte's Enter/Esc handler confirms/cancels via these.
+  hasCurvePending = $state(false);
+  confirmCurveFn: (() => void) | null = null;
+  cancelCurveFn: (() => void) | null = null;
   // Text-tool automation hooks — registered by Canvas.svelte on mount.
   beginTextFn: ((x: number, y: number, w: number, h: number) => void) | null = null;
   setTextValueFn: ((value: string) => void) | null = null;
@@ -259,7 +579,9 @@ class EditorState {
   selectionVersion = $state(0);
 
   get selection(): SelectionMask | null { return this._selection; }
-  get hasSelection(): boolean { return this._selection !== null; }
+  // Reads selectionVersion so reactive consumers (e.g. menu enabled-state)
+  // re-run when the mask changes — _selection itself is off the reactive graph.
+  get hasSelection(): boolean { this.selectionVersion; return this._selection !== null; }
   // Raw mask buffer for drawing ops; null when nothing is selected.
   get selectionData(): Uint8Array | null { return this._selection?.data ?? null; }
 
@@ -295,6 +617,30 @@ class EditorState {
     // inverse is the whole canvas.
     if (!this._selection) { this.selectAll(); return; }
     this.setSelection(maskInvert(this._selection));
+  }
+
+  // Delete (clear to transparent) the selected pixels on the active layer, or
+  // the whole layer when nothing is selected. Undoable. Respects mask coverage
+  // so feathered edges fade out proportionally. Bound to the Delete key.
+  deleteSelection() {
+    const layer = this.activeLayer;
+    if (!layer || !layer.pixels || layer.locked) return;
+    const mask = this.selectionData;
+    this.recordPixelEdit('删除', () => {
+      const d = layer.pixels!.data;
+      if (mask) {
+        // Reduce alpha by the selection coverage (full coverage → fully cleared).
+        for (let i = 0; i < mask.length; i++) {
+          if (mask[i] === 0) continue;
+          const a = i * 4 + 3;
+          d[a] = Math.round(d[a] * (1 - mask[i] / 255));
+        }
+      } else {
+        // No selection → clear the entire layer.
+        d.fill(0);
+      }
+      bridge.uploadLayer(layer.id, layer.pixels!);
+    }, layer);
   }
 
   execute(cmd: Command) {
@@ -399,9 +745,22 @@ class EditorState {
   replaceDocument(newDoc: Document) {
     const oldIds = this.doc.layers.map(l => l.id);
     this.doc = newDoc;
+    this.hasDocument = true;
     this.clearSelection();
     this.history.clear();
     this.rebuildAfterStructuralChange(oldIds);
+    this.dirty = false;
+  }
+
+  // Close the current document, returning to the empty no-document state (需求4).
+  // Frees GPU textures; the placeholder doc keeps consumers null-safe.
+  closeDocument() {
+    for (const layer of this.doc.layers) bridge.removeLayer(layer.id);
+    this.doc = createDocument(1, 1);
+    this.hasDocument = false;
+    this.currentPath = null;
+    this.clearSelection();
+    this.history.clear();
     this.dirty = false;
   }
 
@@ -415,6 +774,13 @@ class EditorState {
     for (const layer of this.doc.layers) {
       if (!layer.pixels) continue;
       layer.pixels = cropPixels(layer.pixels, this.doc.width, this.doc.height, cx, cy, cw, ch);
+      // Keep any off-canvas source cache in sync: its origin shifts opposite the
+      // crop, then re-blit content that's now inside the (possibly larger) canvas
+      // so an outward crop / canvas-grow reveals previously-clipped pixels (需求5).
+      if (layer.source) {
+        layer.source = { ...layer.source, x: layer.source.x - cx, y: layer.source.y - cy };
+        reblitSource(layer.pixels, cw, ch, layer.source);
+      }
     }
     this.doc.width = cw;
     this.doc.height = ch;
@@ -426,6 +792,41 @@ class EditorState {
   // Crop the whole document to (x, y, w, h). Thin wrapper over resizeCanvasTo.
   cropDocument(x: number, y: number, w: number, h: number) {
     return this.resizeCanvasTo(x, y, w, h);
+  }
+
+  // Bounding box of all non-transparent pixels across the visible layers, in
+  // document coordinates. Returns null when the canvas is fully transparent.
+  contentBounds(): { x: number; y: number; w: number; h: number } | null {
+    const W = this.doc.width, H = this.doc.height;
+    let minX = W, minY = H, maxX = -1, maxY = -1;
+    for (const layer of this.doc.layers) {
+      if (!layer.visible || !layer.pixels) continue;
+      const d = layer.pixels.data;
+      for (let y = 0; y < H; y++) {
+        for (let x = 0; x < W; x++) {
+          if (d[(y * W + x) * 4 + 3] !== 0) {
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+            if (y < minY) minY = y;
+            if (y > maxY) maxY = y;
+          }
+        }
+      }
+    }
+    if (maxX < minX || maxY < minY) return null;
+    return { x: minX, y: minY, w: maxX - minX + 1, h: maxY - minY + 1 };
+  }
+
+  // Trim the canvas to the tightest rectangle containing non-transparent pixels
+  // (裁剪工具的"按内容裁切"). No-op if there's nothing to trim or the content
+  // already fills the canvas.
+  trimToContent(): { width: number; height: number } | null {
+    const b = this.contentBounds();
+    if (!b) return null;
+    if (b.x === 0 && b.y === 0 && b.w === this.doc.width && b.h === this.doc.height) {
+      return { width: this.doc.width, height: this.doc.height };
+    }
+    return this.resizeCanvasTo(b.x, b.y, b.w, b.h);
   }
 
   // Canvas size with a 9-box anchor. newW/newH is the target size; anchorCol and
