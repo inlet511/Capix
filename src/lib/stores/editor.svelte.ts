@@ -536,6 +536,8 @@ class EditorState {
   cropPendingSize = $state<{ w: number; h: number } | null>(null);
   confirmCropFn: (() => void) | null = null;
   cancelCropFn: (() => void) | null = null;
+  // Resize the pending crop rect by editing W or H while keeping the top-left anchor.
+  resizeCropFn: ((w: number | null, h: number | null) => void) | null = null;
 
   // Bézier curve tool: a path is being placed. App.svelte's Enter/Esc handler
   // confirms/cancels via these callbacks (需求9).
@@ -676,6 +678,94 @@ class EditorState {
 
   setActiveLayer(id: string) {
     this.doc.activeLayerId = id;
+  }
+
+  // Composite two layers (src over dst) into dst's pixel buffer.
+  // Both must be the same size (= document size). Respects src.opacity.
+  private _compositeSrcOverDst(dst: Layer, src: Layer) {
+    if (!dst.pixels || !src.pixels) return;
+    const d = dst.pixels.data;
+    const s = src.pixels.data;
+    const op = src.opacity;
+    for (let i = 0; i < d.length; i += 4) {
+      const sa = (s[i + 3] / 255) * op;
+      if (sa <= 0) continue;
+      const da = d[i + 3] / 255;
+      const outA = sa + da * (1 - sa);
+      if (outA <= 0) continue;
+      const inv = 1 / outA;
+      d[i]     = (s[i]     * sa + d[i]     * da * (1 - sa)) * inv;
+      d[i + 1] = (s[i + 1] * sa + d[i + 1] * da * (1 - sa)) * inv;
+      d[i + 2] = (s[i + 2] * sa + d[i + 2] * da * (1 - sa)) * inv;
+      d[i + 3] = Math.round(outA * 255);
+    }
+  }
+
+  // Merge active layer down onto the one below it.
+  mergeDown() {
+    const layers = this.doc.layers;
+    const idx = layers.findIndex(l => l.id === this.doc.activeLayerId);
+    if (idx <= 0) return; // nothing below, or not found
+    const upper = layers[idx];
+    const lower = layers[idx - 1];
+    if (!upper.pixels || !lower.pixels) return;
+
+    // Snapshot both layers so the merge is undoable as one step.
+    const tokLower = this.beginPixelEdit(lower);
+    this._compositeSrcOverDst(lower, upper);
+    this.commitPixelEdit(tokLower, '向下合并');
+    bridge.uploadLayer(lower.id, lower.pixels);
+
+    // Remove the upper layer (not undoable structurally, matches PS behavior).
+    layers.splice(idx, 1);
+    bridge.removeLayer(upper.id);
+    this.doc.activeLayerId = lower.id;
+    this.dirty = true;
+  }
+
+  // Merge all visible layers into one, keeping the bottom-most layer.
+  mergeAll() {
+    const layers = this.doc.layers;
+    const visible = layers.filter(l => l.visible && l.pixels);
+    if (visible.length <= 1) return;
+
+    // Composite from bottom to top into a fresh buffer.
+    const w = this.doc.width, h = this.doc.height;
+    const merged = new ImageData(w, h);
+    const out = merged.data;
+    for (const layer of visible) {
+      const s = layer.pixels!.data;
+      const op = layer.opacity;
+      for (let i = 0; i < out.length; i += 4) {
+        const sa = (s[i + 3] / 255) * op;
+        if (sa <= 0) continue;
+        const da = out[i + 3] / 255;
+        const outA = sa + da * (1 - sa);
+        if (outA <= 0) continue;
+        const inv = 1 / outA;
+        out[i]     = (s[i]     * sa + out[i]     * da * (1 - sa)) * inv;
+        out[i + 1] = (s[i + 1] * sa + out[i + 1] * da * (1 - sa)) * inv;
+        out[i + 2] = (s[i + 2] * sa + out[i + 2] * da * (1 - sa)) * inv;
+        out[i + 3] = Math.round(outA * 255);
+      }
+    }
+
+    // Write result into the bottom visible layer and remove the rest.
+    const bottom = visible[0];
+    const tokBottom = this.beginPixelEdit(bottom);
+    bottom.pixels!.data.set(merged.data);
+    this.commitPixelEdit(tokBottom, '合并全部图层');
+    bridge.uploadLayer(bottom.id, bottom.pixels!);
+
+    const keepIds = new Set(layers.filter(l => !l.visible || !l.pixels).map(l => l.id));
+    keepIds.add(bottom.id);
+    const toRemove = layers.filter(l => !keepIds.has(l.id));
+    for (const l of toRemove) {
+      layers.splice(layers.indexOf(l), 1);
+      bridge.removeLayer(l.id);
+    }
+    this.doc.activeLayerId = bottom.id;
+    this.dirty = true;
   }
 
   // Console panel visibility (backtick key / menu). Shows it in the bottom zone.

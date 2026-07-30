@@ -21,9 +21,48 @@
     if (layer) layer.visible = !layer.visible;
   }
 
+  // Context menu state
+  let ctxMenu = $state<{ x: number; y: number; layerId: string } | null>(null);
+
+  function onLayerContextMenu(e: MouseEvent, layerId: string) {
+    e.preventDefault();
+    editor.setActiveLayer(layerId);
+    ctxMenu = { x: e.clientX, y: e.clientY, layerId };
+  }
+
+  function closeCtx() { ctxMenu = null; }
+
+  function ctxMergeDown() {
+    closeCtx();
+    editor.mergeDown();
+  }
+
+  function ctxMergeAll() {
+    closeCtx();
+    editor.mergeAll();
+  }
+
   // Layers displayed top-to-bottom (reverse of array order)
   let reversed = $derived([...editor.doc.layers].reverse());
+
+  // Whether there is a layer below the active one (for disabling mergeDown)
+  let canMergeDown = $derived(() => {
+    const idx = editor.doc.layers.findIndex(l => l.id === editor.doc.activeLayerId);
+    return idx > 0;
+  });
 </script>
+
+<!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
+{#if ctxMenu}
+  <div class="ctx-backdrop" onclick={closeCtx}></div>
+  <div class="ctx-menu" style="left:{ctxMenu.x}px; top:{ctxMenu.y}px;">
+    <button class="ctx-item" onclick={ctxMergeDown} disabled={!canMergeDown()}>向下合并</button>
+    <button class="ctx-item" onclick={ctxMergeAll} disabled={editor.doc.layers.length <= 1}>合并全部图层</button>
+    <div class="ctx-sep"></div>
+    <button class="ctx-item" onclick={() => { closeCtx(); deleteLayer(); }}
+            disabled={editor.doc.layers.length <= 1}>删除图层</button>
+  </div>
+{/if}
 
 <div class="panel">
   <div class="layer-props">
@@ -44,6 +83,7 @@
       <div class="layer-item"
            class:active={layer.id === editor.doc.activeLayerId}
            onclick={() => editor.setActiveLayer(layer.id)}
+           oncontextmenu={(e) => onLayerContextMenu(e, layer.id)}
            onkeydown={(e) => { if (e.key === 'Enter') editor.setActiveLayer(layer.id); }}
            role="button" tabindex="0">
         <button class="eye"
@@ -101,4 +141,27 @@
     border-radius: 4px; cursor: pointer;
   }
   .layer-actions button:hover { background: var(--accent); }
+
+  /* Right-click context menu */
+  .ctx-backdrop {
+    position: fixed; inset: 0; z-index: 999;
+  }
+  .ctx-menu {
+    position: fixed; z-index: 1000;
+    min-width: 140px;
+    background: var(--bg-secondary);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    box-shadow: 0 4px 12px rgba(0,0,0,0.5);
+    padding: 4px 0;
+  }
+  .ctx-item {
+    display: block; width: 100%; text-align: left;
+    background: none; border: none;
+    color: var(--text-primary);
+    padding: 6px 14px; cursor: pointer; font-size: 12px;
+  }
+  .ctx-item:hover:not(:disabled) { background: var(--accent); color: var(--text-active); }
+  .ctx-item:disabled { opacity: 0.4; cursor: default; }
+  .ctx-sep { height: 1px; background: var(--border); margin: 4px 0; }
 </style>

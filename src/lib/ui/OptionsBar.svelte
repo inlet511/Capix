@@ -105,7 +105,12 @@
     <span class="hint">点击放大，Alt+点击缩小</span>
   {:else if editor.activeTool === 'crop'}
     {#if editor.cropPendingSize}
-      <span class="hint">新尺寸 {editor.cropPendingSize.w} × {editor.cropPendingSize.h}</span>
+      <NumberField label="宽" unit="px" min={1} max={editor.doc.width}
+        value={editor.cropPendingSize.w}
+        onchange={(v) => editor.resizeCropFn?.(v, null)} />
+      <NumberField label="高" unit="px" min={1} max={editor.doc.height}
+        value={editor.cropPendingSize.h}
+        onchange={(v) => editor.resizeCropFn?.(null, v)} />
       <div class="divider"></div>
       <button class="btn" onclick={() => editor.confirmCropFn?.()}>确认裁剪 (Enter)</button>
       <button class="btn" onclick={() => editor.cancelCropFn?.()}>取消 (Esc)</button>

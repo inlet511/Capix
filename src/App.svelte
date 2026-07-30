@@ -273,10 +273,19 @@
   </Panel>
 {/each}
 
-<!-- Precise drop-target highlight while dragging a panel. -->
+<!-- Precise drop-target highlight while dragging a panel.
+     'tab' kind: render a tab-strip-height bar at the top of the leaf so the
+     user clearly sees "will merge into tab group". Other kinds: shade the half. -->
 {#if editor.dragPanelId && editor.dropRect}
-  <div class="drop-highlight"
-       style="left:{editor.dropRect.x}px; top:{editor.dropRect.y}px; width:{editor.dropRect.w}px; height:{editor.dropRect.h}px;"></div>
+  {#if editor.dropTarget?.kind === 'tab'}
+    <div class="drop-highlight drop-tab"
+         style="left:{editor.dropRect.x}px; top:{editor.dropRect.y}px; width:{editor.dropRect.w}px; height:{editor.dropRect.h}px;"></div>
+    <div class="drop-tab-bar"
+         style="left:{editor.dropRect.x}px; top:{editor.dropRect.y}px; width:{editor.dropRect.w}px;"></div>
+  {:else}
+    <div class="drop-highlight"
+         style="left:{editor.dropRect.x}px; top:{editor.dropRect.y}px; width:{editor.dropRect.w}px; height:{editor.dropRect.h}px;"></div>
+  {/if}
 {/if}
 
 {#if editor.dialog === 'new-document'}
@@ -368,10 +377,24 @@
     position: fixed;
     z-index: 500;
     pointer-events: none;
-    background: rgba(56, 139, 253, 0.28);
+    background: rgba(56, 139, 253, 0.18);
     border: 2px solid #388bfd;
     border-radius: 3px;
     transition: left 0.06s, top 0.06s, width 0.06s, height 0.06s;
+  }
+  /* Tab-merge: lighter fill + a solid bar across the top to signal "will tab here". */
+  .drop-highlight.drop-tab {
+    background: rgba(56, 139, 253, 0.10);
+    border-color: #388bfd;
+  }
+  .drop-tab-bar {
+    position: fixed;
+    z-index: 501;
+    pointer-events: none;
+    height: 3px;
+    background: #388bfd;
+    border-radius: 2px;
+    transition: left 0.06s, top 0.06s, width 0.06s;
   }
   .modal-backdrop {
     position: fixed;

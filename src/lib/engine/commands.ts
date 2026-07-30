@@ -582,6 +582,26 @@ def({
   },
 });
 
+def({
+  name: 'merge_down',
+  description: '将激活图层向下合并到下方图层（下方图层须存在）。',
+  params: {},
+  handler: () => {
+    editor.mergeDown();
+    return { ok: true };
+  },
+});
+
+def({
+  name: 'merge_all',
+  description: '将所有可见图层合并为一个图层。',
+  params: {},
+  handler: () => {
+    editor.mergeAll();
+    return { ok: true };
+  },
+});
+
 // ---- View ----------------------------------------------------------------
 
 def({

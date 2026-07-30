@@ -140,6 +140,18 @@
     editor.confirmTextFloatFn = confirmTextFloat;
     editor.confirmCropFn = confirmCrop;
     editor.cancelCropFn  = cancelCrop;
+    editor.resizeCropFn  = (w, h) => {
+      if (!cropRect) return;
+      const newW = Math.max(1, Math.round(w ?? (cropRect.right - cropRect.left)));
+      const newH = Math.max(1, Math.round(h ?? (cropRect.bottom - cropRect.top)));
+      const newRect = {
+        left: cropRect.left,
+        top:  cropRect.top,
+        right:  cropRect.left + Math.min(newW, editor.doc.width  - cropRect.left),
+        bottom: cropRect.top  + Math.min(newH, editor.doc.height - cropRect.top),
+      };
+      setCropPending(newRect);
+    };
     editor.confirmBezierFn = confirmBezier;
     editor.cancelBezierFn  = cancelBezier;
     editor.confirmCurveFn = confirmCurve;
@@ -1221,6 +1233,10 @@
   }
 
   function handlePointerUp(e: PointerEvent) {
+    const rect = containerEl.getBoundingClientRect();
+    const sx = e.clientX - rect.left;
+    const sy = e.clientY - rect.top;
+
     if (isPanning) { isPanning = false; }
 
     if (moving) {

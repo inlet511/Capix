@@ -70,6 +70,8 @@
     menu('图层', [
       { label: '新建图层', run: () => runCommand('add_layer') },
       { label: '删除图层', run: () => runCommand('delete_layer') },
+      { label: '向下合并', run: () => editor.mergeDown(), disabled: !editor.hasDocument },
+      { label: '合并全部图层', run: () => editor.mergeAll(), disabled: !editor.hasDocument },
       { label: '图层顺时针旋转 90°', run: () => runCommand('rotate_layer', { dir: 'cw' }) },
       { label: '图层逆时针旋转 90°', run: () => runCommand('rotate_layer', { dir: 'ccw' }) },
       { label: '图层旋转 180°', run: () => runCommand('rotate_layer', { dir: '180' }) },

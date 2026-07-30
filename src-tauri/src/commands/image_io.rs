@@ -2,35 +2,36 @@ use image::{DynamicImage, GenericImageView, ImageFormat};
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{PngEncoder, CompressionType, FilterType as PngFilterType};
 use image::{ImageEncoder, ExtendedColorType};
-use serde::{Serialize, Deserialize};
+use serde::Deserialize;
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::Path;
 use tauri::command;
+use tauri::ipc::Response;
 
 use crate::error::AppError;
 
-#[derive(Serialize)]
-pub struct ImageData {
-    pub width: u32,
-    pub height: u32,
-    pub pixels: Vec<u8>, // RGBA flat array
-}
-
+// load_image returns a binary IPC response (no JSON overhead for large pixel
+// arrays). Layout: [width: u32 LE][height: u32 LE][RGBA bytes...].
+// The JS side reads it as ArrayBuffer and unpacks the header manually.
 #[command]
-pub fn load_image(path: String) -> Result<ImageData, String> {
+pub fn load_image(path: String) -> Result<Response, String> {
     load_image_inner(&path).map_err(|e| e.to_string())
 }
 
-fn load_image_inner(path: &str) -> Result<ImageData, AppError> {
+fn load_image_inner(path: &str) -> Result<Response, AppError> {
     let img = image::open(Path::new(path))?;
     let (width, height) = img.dimensions();
     let rgba = img.to_rgba8();
-    Ok(ImageData {
-        width,
-        height,
-        pixels: rgba.into_raw(),
-    })
+    let pixels = rgba.into_raw();
+
+    // Pack [width u32 LE][height u32 LE][pixels...]
+    let mut buf = Vec::with_capacity(8 + pixels.len());
+    buf.extend_from_slice(&width.to_le_bytes());
+    buf.extend_from_slice(&height.to_le_bytes());
+    buf.extend_from_slice(&pixels);
+
+    Ok(Response::new(buf))
 }
 
 #[command]

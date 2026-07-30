@@ -4,10 +4,14 @@ import { editor } from './stores/editor.svelte';
 import { createLayerFromPixels, createDocumentFromLayer } from './engine';
 import { bridge } from './bridge';
 
-interface LoadedImage {
-  width: number;
-  height: number;
-  pixels: number[];
+// Decode the binary IPC response from `load_image`.
+// Layout: [width u32 LE][height u32 LE][RGBA bytes...]
+function decodeImageBuffer(buf: ArrayBuffer): { width: number; height: number; pixels: Uint8ClampedArray } {
+  const dv = new DataView(buf);
+  const width  = dv.getUint32(0, true);
+  const height = dv.getUint32(4, true);
+  const pixels = new Uint8ClampedArray(buf, 8);
+  return { width, height, pixels };
 }
 
 // Derive a layer name from a file path (basename without directory).
@@ -22,17 +26,15 @@ function baseName(path: string): string {
 // canvas-grow can reveal it (like Photoshop's "smart" placed pixels). Returns
 // the new layer id.
 export async function openImageAsLayer(path: string): Promise<string> {
-  const img = await invoke<LoadedImage>('load_image', { path });
-  const rgba = new Uint8ClampedArray(img.pixels);
+  const buf = await invoke<ArrayBuffer>('load_image', { path });
+  const img = decodeImageBuffer(buf);
 
   const layer = createLayerFromPixels(
     editor.doc.width, editor.doc.height, new Uint8ClampedArray(0),
     baseName(path),
   );
-  // Place the loaded image at the top-left of the canvas; clip to the canvas for
-  // the visible pixels but keep the whole image in the source cache.
-  blitClipped(layer.pixels!, editor.doc.width, editor.doc.height, rgba, img.width, img.height, 0, 0);
-  layer.source = { data: rgba, w: img.width, h: img.height, x: 0, y: 0 };
+  blitClipped(layer.pixels!, editor.doc.width, editor.doc.height, img.pixels, img.width, img.height, 0, 0);
+  layer.source = { data: img.pixels, w: img.width, h: img.height, x: 0, y: 0 };
   editor.doc.layers.push(layer);
   editor.doc.activeLayerId = layer.id;
   bridge.uploadLayer(layer.id, layer.pixels!);
@@ -64,9 +66,9 @@ function blitClipped(
 // Open an image file as a brand-new document, REPLACING the current one (需求3).
 // The new document is exactly the image's size with a single background layer.
 export async function openImageAsDocument(path: string): Promise<void> {
-  const img = await invoke<LoadedImage>('load_image', { path });
-  const rgba = new Uint8ClampedArray(img.pixels);
-  const doc = createDocumentFromLayer(img.width, img.height, rgba, baseName(path));
+  const buf = await invoke<ArrayBuffer>('load_image', { path });
+  const img = decodeImageBuffer(buf);
+  const doc = createDocumentFromLayer(img.width, img.height, img.pixels, baseName(path));
   editor.replaceDocument(doc);
 }
 

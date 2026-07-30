@@ -5,6 +5,7 @@
 
 use capix_lib::ai_server::{self, CommandResponse, PendingMap, ServerLog, DEFAULT_PORT};
 use capix_lib::commands::{brushes, capix_io, fonts, image_io};
+use tauri::Manager;
 
 /// Called by the frontend to deliver the result of an AI command back to the
 /// HTTP handler that is waiting on it.
@@ -39,6 +40,19 @@ fn main() {
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(DEFAULT_PORT);
             ai_server::start(handle, pending.clone(), server_log.clone(), port);
+
+            // Set the window icon. Embed the 256×256 PNG at compile time,
+            // decode with the `image` crate, and hand RGBA pixels to Tauri.
+            if let Some(win) = app.get_webview_window("main") {
+                const ICON_PNG: &[u8] = include_bytes!("../icons/256x256.png");
+                if let Ok(img) = image::load_from_memory(ICON_PNG) {
+                    let rgba = img.to_rgba8();
+                    let (w, h) = (rgba.width(), rgba.height());
+                    let icon = tauri::image::Image::new(rgba.into_raw().leak(), w, h);
+                    let _ = win.set_icon(icon);
+                }
+            }
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

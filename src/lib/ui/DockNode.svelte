@@ -16,6 +16,8 @@
   // drag): flag the panel id + start point; App owns the document-level move/up.
   function onTabDown(e: PointerEvent, id: string) {
     if ((e.target as HTMLElement).closest('.tab-btn-x')) return;
+    // Switch tab immediately on pointerdown (before drag may start).
+    editor.setActiveTab(node.nid, id);
     e.preventDefault();
     e.stopPropagation();
     editor.dragStartX = e.clientX;
@@ -24,16 +26,21 @@
     editor.dropTarget = null;
     editor.dropRect = null;
   }
+
+  // While this leaf contains the panel being dragged, disable pointer-events so
+  // elementFromPoint can see the drop targets underneath.
+  const selfDragging = $derived(
+    node.kind === 'tabs' && editor.dragPanelId !== null && node.panels.includes(editor.dragPanelId)
+  );
 </script>
 
 {#if node.kind === 'tabs'}
-  <div class="leaf" data-nid={node.nid} data-region={region}>
+  <div class="leaf" class:self-dragging={selfDragging} data-nid={node.nid} data-region={region}>
     <div class="tab-strip" role="tablist">
       {#each node.panels as id (id)}
         <div class="tab" class:active={id === node.active}
              role="tab" tabindex="-1" aria-selected={id === node.active}
-             onpointerdown={(e) => onTabDown(e, id)}
-             onclick={() => editor.setActiveTab(node.nid, id)}>
+             onpointerdown={(e) => onTabDown(e, id)}>
           <span class="tab-label">{PANEL_TITLES[id] ?? id}</span>
         </div>
       {/each}
@@ -64,6 +71,8 @@
     min-width: 0;
     background: var(--bg-panel);
   }
+  /* While the panel in this leaf is being dragged, let hit-tests see through. */
+  .leaf.self-dragging { pointer-events: none; opacity: 0.6; }
   .tab-strip {
     display: flex;
     align-items: stretch;
