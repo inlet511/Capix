@@ -12,6 +12,48 @@ export interface Layer {
   // grows or is cropped outward, previously-clipped content is re-blitted from
   // here. It's a rebuildable cache — not persisted to .capix.
   source?: { data: Uint8ClampedArray; w: number; h: number; x: number; y: number } | null;
+  // Layer styles (投影/描边/外发光/颜色叠加). Persisted to .capix. Effects are
+  // baked to document-sized textures on demand (see engine/layer-effects) and
+  // cached in the non-persistent _fx* fields below.
+  style?: LayerStyle | null;
+  // Rebuildable effect texture caches — NOT persisted; recomputed from `style`
+  // whenever the layer pixels or the style change. `below` draws behind the
+  // layer (drop shadow, outer glow), `above` draws in front (stroke, color
+  // overlay). Null when that side has no active effect.
+  _fxBelow?: ImageData | null;
+  _fxAbove?: ImageData | null;
+}
+
+// A single layer's attached styles. Each effect is optional; when present its
+// `enabled` flag gates it (so the dialog can keep params while toggling off).
+export interface LayerStyle {
+  dropShadow?: {
+    enabled: boolean;
+    color: string;      // hex
+    opacity: number;    // 0-1
+    offsetX: number;    // px
+    offsetY: number;    // px
+    blur: number;       // px gaussian radius
+  };
+  outerGlow?: {
+    enabled: boolean;
+    color: string;
+    opacity: number;
+    blur: number;       // px
+    spread: number;     // 0-1, pushes the glow outward before blurring
+  };
+  stroke?: {
+    enabled: boolean;
+    color: string;
+    opacity: number;
+    width: number;      // px
+    position: 'outer' | 'inner' | 'center';
+  };
+  colorOverlay?: {
+    enabled: boolean;
+    color: string;
+    opacity: number;
+  };
 }
 
 export type BlendMode =

@@ -27,6 +27,11 @@ pub struct CapixLayer {
     pub opacity: f64,
     #[serde(rename = "blendMode")]
     pub blend_mode: String,
+    // Layer styles (投影/描边/等). Opaque JSON — the Rust side just carries it
+    // through into/out of the manifest without knowing its shape (the frontend
+    // owns the schema). Null/absent when the layer has no styles.
+    #[serde(default)]
+    pub style: Option<serde_json::Value>,
     // RGBA flat buffer, document-sized. Carried in/out as the layer PNG; the
     // manifest uses the separate ManifestLayer struct, so this is never part of
     // manifest.json — but it MUST participate in (de)serialization of the
@@ -55,6 +60,8 @@ struct ManifestLayer {
     opacity: f64,
     #[serde(rename = "blendMode")]
     blend_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    style: Option<serde_json::Value>,
     file: String,
 }
 
@@ -114,6 +121,7 @@ fn save_capix_inner(
             locked: layer.locked,
             opacity: layer.opacity,
             blend_mode: layer.blend_mode.clone(),
+            style: layer.style.clone(),
             file: fname,
         });
     }
@@ -173,6 +181,7 @@ fn load_capix_inner(path: &str) -> Result<CapixDoc, AppError> {
             locked: ml.locked,
             opacity: ml.opacity,
             blend_mode: ml.blend_mode.clone(),
+            style: ml.style.clone(),
             pixels: rgba.into_raw(),
         });
     }

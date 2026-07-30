@@ -1,7 +1,7 @@
 <script lang="ts">
   import { editor } from '../stores/editor.svelte';
   import { openImageDialog, exportImageDialog, importImageDialog } from '../file-service';
-  import { saveCapixDialog, saveCapixCurrent, openCapixDialog } from '../capix-service';
+  import { saveCapixDialog, saveCapixCurrent, openCapixDialog, overwriteOriginalImage } from '../capix-service';
   import { closeDocumentGuarded } from '../doc-service';
   import { runCommand } from '../engine/commands';
   import { getCurrentWindow } from '@tauri-apps/api/window';
@@ -15,94 +15,126 @@
   function closeWindow() { appWindow.close(); }
 
   interface MenuAction {
-    label: string;
+    label?: string;
     run?: () => void;
     disabled?: boolean;
+    separator?: boolean;
+    submenu?: MenuAction[];
   }
 
   function menu(label: string, items: MenuAction[]) {
     return { label, items };
   }
 
+  const sep: MenuAction = { separator: true };
+
   const menus = $derived([
     menu('文件', [
       { label: '新建…', run: () => editor.openDialog('new-document') },
+      sep,
       { label: '打开图片…', run: () => openImageDialog() },
       { label: '打开 .capix…', run: () => openCapixDialog() },
       { label: '导入图片…', run: () => importImageDialog(), disabled: !editor.hasDocument },
+      sep,
       { label: '保存', run: () => saveCapixCurrent(), disabled: !editor.hasDocument },
       { label: '另存为 .capix…', run: () => saveCapixDialog(), disabled: !editor.hasDocument },
+      { label: '覆盖原图保存', run: () => overwriteOriginalImage(), disabled: !editor.imagePath },
       { label: '导出图片…', run: () => exportImageDialog(), disabled: !editor.hasDocument },
+      sep,
       { label: '关闭文档', run: () => closeDocumentGuarded(), disabled: !editor.hasDocument },
     ]),
     menu('编辑', [
       { label: '撤销', run: () => editor.undo(), disabled: !editor.history.canUndo },
       { label: '重做', run: () => editor.redo(), disabled: !editor.history.canRedo },
+      sep,
       { label: '快捷键设置…', run: () => editor.openDialog('keybindings') },
       { label: '首选项…', run: () => editor.openDialog('preferences') },
-    ]),
-    menu('选择', [
-      { label: '全选', run: () => editor.selectAll(), disabled: !editor.hasDocument },
-      { label: '取消选择', run: () => editor.clearSelection(), disabled: !editor.hasSelection },
-      { label: '反选', run: () => editor.invertSelection(), disabled: !editor.hasDocument },
-      { label: '删除选区内容', run: () => editor.deleteSelection(), disabled: !editor.hasDocument },
     ]),
     menu('图像', [
       { label: '图像大小…', run: () => editor.openDialog('image-size') },
       { label: '画布大小…', run: () => editor.openDialog('canvas-size') },
-      { label: '顺时针旋转 90°', run: () => runCommand('rotate_document', { dir: 'cw' }) },
-      { label: '逆时针旋转 90°', run: () => runCommand('rotate_document', { dir: 'ccw' }) },
-      { label: '旋转 180°', run: () => runCommand('rotate_document', { dir: '180' }) },
-      { label: '水平翻转画布', run: () => runCommand('flip_document', { axis: 'h' }) },
-      { label: '垂直翻转画布', run: () => runCommand('flip_document', { axis: 'v' }) },
-    ]),
-    menu('调整', [
-      { label: '亮度/对比度…', run: () => editor.openDialog('adjust:brightnessContrast') },
-      { label: '色阶…', run: () => editor.openDialog('adjust:levels') },
-      { label: '曲线…', run: () => editor.openDialog('adjust:curves') },
-      { label: '曝光度…', run: () => editor.openDialog('adjust:exposure') },
-      { label: '自然饱和度…', run: () => editor.openDialog('adjust:saturation') },
-      { label: '色彩平衡…', run: () => editor.openDialog('adjust:colorBalance') },
-      { label: '黑白', run: () => editor.openDialog('adjust:blackWhite') },
-      { label: '反相', run: () => editor.openDialog('adjust:invert') },
-      { label: '阈值…', run: () => editor.openDialog('adjust:threshold') },
+      sep,
+      { label: '调整', submenu: [
+        { label: '亮度/对比度…', run: () => editor.openDialog('adjust:brightnessContrast') },
+        { label: '色阶…', run: () => editor.openDialog('adjust:levels') },
+        { label: '曲线…', run: () => editor.openDialog('adjust:curves') },
+        { label: '曝光度…', run: () => editor.openDialog('adjust:exposure') },
+        { label: '自然饱和度…', run: () => editor.openDialog('adjust:saturation') },
+        { label: '色彩平衡…', run: () => editor.openDialog('adjust:colorBalance') },
+        sep,
+        { label: '黑白', run: () => editor.openDialog('adjust:blackWhite') },
+        { label: '反相', run: () => editor.openDialog('adjust:invert') },
+        { label: '阈值…', run: () => editor.openDialog('adjust:threshold') },
+      ] },
+      sep,
+      { label: '旋转画布', submenu: [
+        { label: '顺时针 90°', run: () => runCommand('rotate_document', { dir: 'cw' }) },
+        { label: '逆时针 90°', run: () => runCommand('rotate_document', { dir: 'ccw' }) },
+        { label: '180°', run: () => runCommand('rotate_document', { dir: '180' }) },
+      ] },
+      { label: '翻转画布', submenu: [
+        { label: '水平翻转', run: () => runCommand('flip_document', { axis: 'h' }) },
+        { label: '垂直翻转', run: () => runCommand('flip_document', { axis: 'v' }) },
+      ] },
     ]),
     menu('图层', [
       { label: '新建图层', run: () => runCommand('add_layer') },
       { label: '删除图层', run: () => runCommand('delete_layer') },
+      sep,
       { label: '向下合并', run: () => editor.mergeDown(), disabled: !editor.hasDocument },
       { label: '合并全部图层', run: () => editor.mergeAll(), disabled: !editor.hasDocument },
-      { label: '图层顺时针旋转 90°', run: () => runCommand('rotate_layer', { dir: 'cw' }) },
-      { label: '图层逆时针旋转 90°', run: () => runCommand('rotate_layer', { dir: 'ccw' }) },
-      { label: '图层旋转 180°', run: () => runCommand('rotate_layer', { dir: '180' }) },
-      { label: '图层水平翻转', run: () => runCommand('flip_layer', { axis: 'h' }) },
-      { label: '图层垂直翻转', run: () => runCommand('flip_layer', { axis: 'v' }) },
+      sep,
+      { label: '图层样式…', run: () => editor.openDialog('layer-style'), disabled: !editor.hasDocument },
+      sep,
+      { label: '旋转图层', submenu: [
+        { label: '顺时针 90°', run: () => runCommand('rotate_layer', { dir: 'cw' }) },
+        { label: '逆时针 90°', run: () => runCommand('rotate_layer', { dir: 'ccw' }) },
+        { label: '180°', run: () => runCommand('rotate_layer', { dir: '180' }) },
+      ] },
+      { label: '翻转图层', submenu: [
+        { label: '水平翻转', run: () => runCommand('flip_layer', { axis: 'h' }) },
+        { label: '垂直翻转', run: () => runCommand('flip_layer', { axis: 'v' }) },
+      ] },
+    ]),
+    menu('选择', [
+      { label: '全选', run: () => editor.selectAll(), disabled: !editor.hasDocument },
+      { label: '反选', run: () => editor.invertSelection(), disabled: !editor.hasDocument },
+      { label: '取消选择', run: () => editor.clearSelection(), disabled: !editor.hasSelection },
+      sep,
+      { label: '删除选区内容', run: () => editor.deleteSelection(), disabled: !editor.hasDocument },
     ]),
     menu('视图', [
       { label: '放大', run: () => editor.setZoom(editor.zoom * 1.25) },
       { label: '缩小', run: () => editor.setZoom(editor.zoom * 0.8) },
       { label: '实际像素', run: () => editor.resetView() },
+      sep,
       { label: (editor.isPanelVisible('color') ? '隐藏' : '显示') + '颜色面板',
         run: () => editor.togglePanel('color', 'right') },
       { label: (editor.isPanelVisible('layers') ? '隐藏' : '显示') + '图层面板',
         run: () => editor.togglePanel('layers', 'right') },
+      { label: (editor.isPanelVisible('brushes') ? '隐藏' : '显示') + '笔触面板',
+        run: () => editor.togglePanel('brushes', 'right') },
       { label: (editor.consoleOpen ? '隐藏' : '显示') + '命令控制台 (`)',
         run: () => editor.toggleConsole() },
+      sep,
       { label: '重置面板布局', run: () => editor.resetLayout() },
     ]),
   ]);
 
   let openMenu = $state<string | null>(null);
+  let openSubmenu = $state<string | null>(null);
 
   function toggleMenu(label: string) {
     openMenu = openMenu === label ? null : label;
+    openSubmenu = null;
   }
 
-  function closeMenu() { openMenu = null; }
+  function closeMenu() { openMenu = null; openSubmenu = null; }
 
   function activate(item: MenuAction) {
+    if (item.disabled || item.separator || item.submenu) return;
     closeMenu();
-    if (!item.disabled) item.run?.();
+    item.run?.();
   }
 </script>
 
@@ -118,12 +150,41 @@
       </button>
       {#if openMenu === m.label}
         <div class="dropdown">
-          {#each m.items as item}
-            <button class="dropdown-item"
-                    class:disabled={item.disabled}
-                    onclick={() => activate(item)}>
-              {item.label}
-            </button>
+          {#each m.items as item, i}
+            {#if item.separator}
+              <div class="separator"></div>
+            {:else if item.submenu}
+              <div class="submenu-wrap"
+                   role="menuitem" tabindex="-1"
+                   onmouseenter={() => openSubmenu = m.label + i}
+                   onmouseleave={() => openSubmenu = null}>
+                <button class="dropdown-item has-submenu">
+                  <span>{item.label}</span>
+                  <span class="arrow">›</span>
+                </button>
+                {#if openSubmenu === m.label + i}
+                  <div class="dropdown submenu">
+                    {#each item.submenu as sub}
+                      {#if sub.separator}
+                        <div class="separator"></div>
+                      {:else}
+                        <button class="dropdown-item"
+                                class:disabled={sub.disabled}
+                                onclick={() => activate(sub)}>
+                          {sub.label}
+                        </button>
+                      {/if}
+                    {/each}
+                  </div>
+                {/if}
+              </div>
+            {:else}
+              <button class="dropdown-item"
+                      class:disabled={item.disabled}
+                      onclick={() => activate(item)}>
+                {item.label}
+              </button>
+            {/if}
           {/each}
         </div>
       {/if}
@@ -196,6 +257,26 @@
   .dropdown-item.disabled:hover {
     background: none;
     color: var(--text-secondary);
+  }
+  .separator {
+    height: 1px;
+    background: var(--border);
+    margin: 4px 8px;
+  }
+  .submenu-wrap { position: relative; }
+  .dropdown-item.has-submenu {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .submenu-wrap:hover > .dropdown-item.has-submenu {
+    background: var(--accent);
+    color: var(--text-active);
+  }
+  .arrow { opacity: 0.7; padding-left: 12px; }
+  .dropdown.submenu {
+    top: -5px;
+    left: 100%;
   }
   .app-icon {
     width: 18px;

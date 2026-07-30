@@ -14,9 +14,11 @@
   import { ACTION_MAP, defaultKeybindings, eventToCombo } from './lib/engine/keybindings';
   import KeybindingsDialog from './lib/ui/KeybindingsDialog.svelte';
   import CanvasSizeDialog from './lib/ui/CanvasSizeDialog.svelte';
+  import LayerStyleDialog from './lib/ui/LayerStyleDialog.svelte';
   import ImageSizeDialog from './lib/ui/ImageSizeDialog.svelte';
   import AdjustmentDialog from './lib/ui/adjustments/AdjustmentDialog.svelte';
   import ColorPanel from './lib/ui/ColorPanel.svelte';
+  import BrushesPanel from './lib/ui/BrushesPanel.svelte';
   import DockRegion from './lib/ui/DockRegion.svelte';
   import NewDocumentDialog from './lib/ui/NewDocumentDialog.svelte';
   import ExportDialog from './lib/ui/ExportDialog.svelte';
@@ -144,6 +146,7 @@
     editor.loadLayout();
     editor.loadPrefs();
     editor.loadDocPresets();
+    editor.loadBrushPresets();
     window.addEventListener('keydown', handleKeydown);
     document.addEventListener('pointermove', onDocPointerMove);
     document.addEventListener('pointerup', onDocPointerUp);
@@ -232,6 +235,7 @@
 {#snippet panelContent(id: string)}
   {#if id === 'color'}<ColorPanel />
   {:else if id === 'layers'}<LayerPanel />
+  {:else if id === 'brushes'}<BrushesPanel />
   {:else if id === 'console'}<CommandConsole />
   {/if}
 {/snippet}
@@ -305,6 +309,9 @@
 {/if}
 {#if editor.dialog === 'image-size'}
   <ImageSizeDialog onclose={() => editor.closeDialog()} />
+{/if}
+{#if editor.dialog === 'layer-style'}
+  <LayerStyleDialog onclose={() => editor.closeDialog()} />
 {/if}
 {#if editor.dialog?.startsWith('adjust:')}
   {#key editor.dialog}

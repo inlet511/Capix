@@ -60,12 +60,13 @@ export interface LayoutState {
 
 // The panels that exist, with their display titles. New panels added here get
 // merged into a saved layout on load (see mergeLayout).
-export const PANEL_IDS = ['color', 'layers', 'console'] as const;
+export const PANEL_IDS = ['color', 'layers', 'brushes', 'console'] as const;
 export type PanelId = (typeof PANEL_IDS)[number];
 
 export const PANEL_TITLES: Record<string, string> = {
   color: '颜色',
   layers: '图层',
+  brushes: '笔触',
   console: '命令控制台',
 };
 
@@ -217,11 +218,12 @@ function defaultFloats(): Record<string, FloatRect> {
   return {
     color: { x: 200, y: 100, w: 220, h: 300 },
     layers: { x: 120, y: 80, w: 260, h: 360 },
+    brushes: { x: 180, y: 90, w: 240, h: 320 },
     console: { x: 160, y: 120, w: 640, h: 260 },
   };
 }
 function defaultHome(): Record<string, RegionId> {
-  return { color: 'right', layers: 'right', console: 'bottom' };
+  return { color: 'right', layers: 'right', brushes: 'right', console: 'bottom' };
 }
 
 export function defaultLayout(): LayoutState {
@@ -229,7 +231,7 @@ export function defaultLayout(): LayoutState {
     version: 2,
     regions: {
       left: null,
-      right: { kind: 'tabs', nid: nextNid(), panels: ['layers', 'color'], active: 'layers' },
+      right: { kind: 'tabs', nid: nextNid(), panels: ['layers', 'color', 'brushes'], active: 'layers' },
       bottom: null,
     },
     leftWidth: 220,

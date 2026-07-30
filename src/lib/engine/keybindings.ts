@@ -53,6 +53,8 @@ export const ACTIONS: KeyAction[] = [
     run: () => editor.clearSelection() },
   { id: 'select.invert', label: '反选', category: '选择', defaultKey: 'ctrl+shift+i',
     run: () => editor.invertSelection() },
+  { id: 'edit.fillForeground', label: '填充前景色', category: '编辑', defaultKey: 'alt+delete',
+    run: () => editor.fillForeground() },
   { id: 'view.console', label: '命令控制台', category: '视图', defaultKey: '`',
     run: () => editor.toggleConsole() },
 ];

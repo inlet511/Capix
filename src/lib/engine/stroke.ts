@@ -1,4 +1,4 @@
-import { SRGB_TO_LINEAR, linearToSrgbByte } from './color';
+import { SRGB_TO_LINEAR, linearToSrgbByte, rgbToHsv, hsvToRgb } from './color';
 
 export interface RGB { r: number; g: number; b: number }
 
@@ -30,7 +30,51 @@ export interface StrokeOptions {
   // Stroke opacity 0..1 (需求10). Multiplies the whole stroke's alpha at
   // composite time (not per-dab, so overlapping dabs don't build up past it).
   opacity?: number;
+
+  // ---- Brush dynamics / jitter (all 0..1, 0 = off) -----------------------
+  // Per-dab random offset of the dab center, as a fraction of the radius, so a
+  // stroke scatters into a textured band instead of a clean tube.
+  // This is a RADIUS IN PIXELS (R): each dab is offset by a random vector of
+  // length up to R from its nominal position.
+  positionJitter?: number;
+  // Per-dab random size reduction, 0..1 (0 = off, 1 = down to ~5% size).
+  sizeJitter?: number;
+  // 0..1 link between size jitter and position offset: 0 = size varies fully at
+  // random; 1 = a dab's size reduction is proportional to how far it scattered
+  // from center (needs positionJitter > 0 to have an effect).
+  sizePositionLink?: number;
+  // Per-dab random rotation of the head. Only visible for square/stamp heads
+  // (a round dab is rotation-invariant). 1 = full 0..360° range.
+  angleJitter?: number;
+  // Per-dab color jitter, all 0..1, applied to the FOREGROUND color in HSV:
+  //   hueJitter        — random hue shift up to ±180°
+  //   saturationJitter — random saturation delta
+  //   brightnessJitter — random value/brightness delta
+  hueJitter?: number;
+  saturationJitter?: number;
+  brightnessJitter?: number;
+  // Per-dab random opacity reduction: each dab's alpha is scaled by a random
+  // factor in [1-opacityJitter, 1], giving depth variation.
+  opacityJitter?: number;
+  // Optional PRNG seed for reproducible jitter (e.g. the settings preview).
+  seed?: number;
 }
+
+// mulberry32: tiny deterministic PRNG so jitter is reproducible (needed for the
+// live settings preview) and doesn't rely on Math.random. Returns 0..1.
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a |= 0; a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// Module-level counter so each stroke gets a distinct default seed (varied
+// jitter per stroke) without Math.random / Date.now.
+let strokeSeedCounter = 0x1a2b3c4d;
 
 export interface DirtyRect { minX: number; minY: number; maxX: number; maxY: number }
 
@@ -48,6 +92,16 @@ export class StrokeSession {
   private last: { x: number; y: number } | null = null;
   dirty: DirtyRect = { minX: 0, minY: 0, maxX: -1, maxY: -1 };
 
+  // Jitter PRNG and whether per-dab color/opacity variation is active. Color
+  // and opacity jitter can't be expressed in the shared max-coverage buffer
+  // (that path composites once with a single color), so they switch the session
+  // into a per-dab compositing mode; position/angle jitter work in both.
+  private rnd: () => number;
+  private perDab: boolean;
+  // Per-stroke max applied alpha (0..255), so overlapping dabs in per-dab mode
+  // don't build past the stroke opacity — mirrors the fast path's single pass.
+  private strokeAlpha: Uint8Array | null = null;
+
   constructor(
     private pixels: ImageData,
     private width: number,
@@ -56,6 +110,11 @@ export class StrokeSession {
   ) {
     this.strokeBuf = new Uint8Array(width * height);
     this.snapshot = new Uint8ClampedArray(pixels.data);
+    const seed = opts.seed ?? (strokeSeedCounter = (strokeSeedCounter + 0x9e3779b9) | 0);
+    this.rnd = mulberry32(seed);
+    this.perDab = (opts.hueJitter ?? 0) > 0 || (opts.saturationJitter ?? 0) > 0 ||
+      (opts.brightnessJitter ?? 0) > 0 || (opts.opacityJitter ?? 0) > 0;
+    if (this.perDab) this.strokeAlpha = new Uint8Array(width * height);
   }
 
   get hasDirty(): boolean {
@@ -91,11 +150,15 @@ export class StrokeSession {
     const dy = y - this.last.y;
     const dist = Math.hypot(dx, dy);
     // Spacing: user override (fraction of diameter) wins; else derived from
-    // softness (soft brushes need denser dabs to avoid scalloping). Pencil uses
-    // a tight default so hard edges stay continuous.
+    // softness. Dabs are round, so a fast freehand stroke draws a chain of
+    // circles; if they're spaced too far apart their arcs poke out and the edge
+    // reads as scalloped/spiky. We keep spacing tight for ALL brushes so the
+    // dabs overlap into a smooth tube — hard brushes especially, since their
+    // crisp rim makes sparse gaps obvious (this was the old 0.2·d culprit).
+    // Pencil stays at 0.1 to keep its intentionally hard aliased edge continuous.
     const hardness = this.opts.hardness / 100;
     const userSpacing = this.opts.spacing && this.opts.spacing > 0 ? this.opts.spacing : 0;
-    const autoFrac = this.opts.pencil ? 0.1 : (0.06 + 0.14 * hardness);
+    const autoFrac = this.opts.pencil ? 0.1 : (0.05 + 0.05 * hardness);
     const spacingFrac = userSpacing || autoFrac;
     const spacing = Math.max(0.5, this.opts.size * spacingFrac);
     const steps = Math.max(1, Math.ceil(dist / spacing));
@@ -107,13 +170,69 @@ export class StrokeSession {
     this.last = { x, y };
   }
 
-  // Stamp one anti-aliased circular dab into the coverage buffer.
+  // Stamp one anti-aliased dab. Applies position/angle jitter, then either
+  // accumulates coverage into the shared buffer (fast path) or composites the
+  // dab immediately with its own jittered color/alpha (per-dab path).
   private stampDab(x: number, y: number) {
     const w = this.width;
     const h = this.height;
-    const r = Math.max(0.5, this.opts.size / 2);
-    const inner = r * (this.opts.hardness / 100);
-    const rCeil = Math.ceil(r + 1);
+    let r = Math.max(0.5, this.opts.size / 2);
+
+    // Position jitter: nudge the dab center by a random vector whose length is
+    // up to R pixels (positionJitter is an absolute radius in px). Scatters the
+    // stroke into a textured band around the path. `posFrac` (0..1) records how
+    // far this dab landed from the path relative to R — used by size linking.
+    const posR = this.opts.positionJitter ?? 0;
+    let posFrac = 0;
+    if (posR > 0) {
+      const ang = this.rnd() * Math.PI * 2;
+      const magFrac = this.rnd();
+      posFrac = magFrac;
+      const mag = magFrac * posR;
+      x += Math.cos(ang) * mag;
+      y += Math.sin(ang) * mag;
+    }
+
+    // Size jitter: randomly shrink the dab. `sizePositionLink` blends the shrink
+    // driver between fully random (0%) and fully proportional to how far the dab
+    // strayed from center (100%) — so at 100% the farthest-scattered dabs are the
+    // smallest, giving a natural spray/spatter falloff. Applies in both paths
+    // since it only changes the dab's radius (coverage footprint).
+    const sizeJit = this.opts.sizeJitter ?? 0;
+    if (sizeJit > 0) {
+      const link = this.opts.sizePositionLink ?? 0;
+      const driver = link * posFrac + (1 - link) * this.rnd();
+      const scale = Math.max(0.05, 1 - sizeJit * driver);
+      r = Math.max(0.5, r * scale);
+    }
+
+    // Angle jitter: rotate the head (square/stamp only; a round dab is
+    // rotationally symmetric so rotating it is a no-op). We rotate the sample
+    // coordinate by -theta so the head appears rotated by +theta.
+    const angJit = this.opts.angleJitter ?? 0;
+    const square = this.opts.brushType === 'square';
+    const stamp = this.opts.stamp;
+    let cosT = 1, sinT = 0;
+    if (angJit > 0 && (square || (stamp && stamp.w > 0))) {
+      const theta = (this.rnd() * 2 - 1) * angJit * Math.PI; // ±180°·jitter
+      cosT = Math.cos(theta); sinT = Math.sin(theta);
+    }
+
+    // `inner` is the solid core radius; `outer` is where coverage reaches 0. The
+    // smoothstep between them is the anti-aliased rim. At hardness=100 the naive
+    // inner=r would make inner===outer, collapsing the rim to a hard 1→0 step —
+    // that's the stair-stepped/aliased edge. Force at least a ~1px falloff band
+    // (and pull the core in to match) so even a full-hardness dab keeps a smooth
+    // 1px AA rim, like Photoshop. Softer brushes widen the band as before.
+    const AA = 1;
+    const soft = r * (1 - this.opts.hardness / 100); // desired falloff width
+    const band = Math.max(AA, soft);
+    const outer = r + AA;                 // rim ends 1px beyond the nominal radius
+    const inner = Math.max(0, outer - band);
+    // Rotation can push corners of a square/stamp out to r·√2, so widen the
+    // scan box when a rotation is active.
+    const reach = (cosT !== 1 || sinT !== 0) ? r * 1.42 + AA : r + AA;
+    const rCeil = Math.ceil(reach + 1);
     const ix = Math.round(x);
     const iy = Math.round(y);
 
@@ -122,18 +241,32 @@ export class StrokeSession {
     const minY = Math.max(0, iy - rCeil);
     const maxY = Math.min(h - 1, iy + rCeil);
 
-    const square = this.opts.brushType === 'square';
     const pencil = !!this.opts.pencil;
-    const stamp = this.opts.stamp;
+    const rotated = cosT !== 1 || sinT !== 0;
+
+    // Per-dab jittered color/alpha (only computed in per-dab mode).
+    let dabColor = this.opts.color;
+    let dabOpacity = this.opts.opacity ?? 1;
+    if (this.perDab) {
+      dabColor = this.jitterColor();
+      const oJit = this.opts.opacityJitter ?? 0;
+      if (oJit > 0) dabOpacity *= 1 - this.rnd() * oJit;
+    }
 
     for (let py = minY; py <= maxY; py++) {
       for (let px = minX; px <= maxX; px++) {
+        // Sample position relative to the dab center, rotated by -theta.
+        let rx = px - x, ry = py - y;
+        if (rotated) {
+          const nx = rx * cosT + ry * sinT;
+          const ny = -rx * sinT + ry * cosT;
+          rx = nx; ry = ny;
+        }
         let cov: number;
         if (stamp && stamp.w > 0 && stamp.h > 0) {
-          // Sample the stamp image scaled to the dab's bounding box (2r × 2r),
-          // centered on (x, y). Nearest-neighbor is fine for brush masks.
-          const u = (px - x) / (2 * r) + 0.5;
-          const vv = (py - y) / (2 * r) + 0.5;
+          // Sample the stamp image scaled to the dab's bounding box (2r × 2r).
+          const u = rx / (2 * r) + 0.5;
+          const vv = ry / (2 * r) + 0.5;
           if (u < 0 || u >= 1 || vv < 0 || vv >= 1) { cov = 0; }
           else {
             const sx = Math.min(stamp.w - 1, Math.floor(u * stamp.w));
@@ -143,30 +276,117 @@ export class StrokeSession {
         } else if (square) {
           // Square head: coverage from the max-axis (Chebyshev) distance so the
           // dab is a box; same inner/outer falloff for a soft-edged square.
-          const d = Math.max(Math.abs(px - x), Math.abs(py - y));
+          const d = Math.max(Math.abs(rx), Math.abs(ry));
           if (d <= inner) cov = 1;
-          else if (d >= r) cov = 0;
-          else { const t = (d - inner) / (r - inner); cov = 1 - t * t * (3 - 2 * t); }
+          else if (d >= outer) cov = 0;
+          else { const t = (d - inner) / (outer - inner); cov = 1 - t * t * (3 - 2 * t); }
         } else {
-          const dist = Math.hypot(px - x, py - y);
+          const dist = Math.hypot(rx, ry);
           if (dist <= inner) cov = 1;
-          else if (dist >= r) cov = 0;
-          else { const t = (dist - inner) / (r - inner); cov = 1 - t * t * (3 - 2 * t); }
+          else if (dist >= outer) cov = 0;
+          else { const t = (dist - inner) / (outer - inner); cov = 1 - t * t * (3 - 2 * t); }
         }
         // Pencil: hard aliased edge — snap coverage to fully on/off.
         if (pencil) cov = cov >= 0.5 ? 1 : 0;
         if (cov <= 0) continue;
-        const a = pencil ? 255 : Math.round(cov * 255);
         const bi = py * w + px;
-        if (a > this.strokeBuf[bi]) this.strokeBuf[bi] = a;
+        if (this.perDab) {
+          this.compositeDabPixel(bi, cov, dabColor, dabOpacity);
+        } else {
+          const a = pencil ? 255 : Math.round(cov * 255);
+          if (a > this.strokeBuf[bi]) this.strokeBuf[bi] = a;
+        }
       }
     }
     if (maxX >= minX && maxY >= minY) this.growDirty(minX, minY, maxX, maxY);
   }
 
+  // Per-dab color jitter: start from the foreground color and randomly shift
+  // its hue, saturation, and brightness independently (each 0..1 scales its
+  // range). All in HSV so the variation is perceptually natural. sRGB bytes out.
+  private jitterColor(): RGB {
+    const hJ = this.opts.hueJitter ?? 0;
+    const sJ = this.opts.saturationJitter ?? 0;
+    const vJ = this.opts.brightnessJitter ?? 0;
+    if (hJ <= 0 && sJ <= 0 && vJ <= 0) return this.opts.color;
+    const base = this.opts.color;
+    const hsv = rgbToHsv(base.r, base.g, base.b);
+    // Hue: wrap around 360. Sat/brightness: clamp to [0,1].
+    let h = hsv.h + (this.rnd() * 2 - 1) * hJ * 180;
+    h = ((h % 360) + 360) % 360;
+    let s = hsv.s + (this.rnd() * 2 - 1) * sJ;
+    let v = hsv.v + (this.rnd() * 2 - 1) * vJ;
+    s = s < 0 ? 0 : s > 1 ? 1 : s;
+    v = v < 0 ? 0 : v > 1 ? 1 : v;
+    return hsvToRgb(h, s, v);
+  }
+
+  // Composite a single dab's pixel immediately (per-dab mode). Unlike the old
+  // max-over-snapshot model — which left an alpha VALLEY between two soft dab
+  // centers (the seam / white contact line the user saw), because it took the
+  // max of two partial edge coverages instead of merging them — this:
+  //   1. accumulates the stroke's per-pixel coverage as 1 - ∏(1-c), so two
+  //      overlapping soft edges build UP toward opaque and fill the valley;
+  //   2. caps the accumulated coverage at the stroke opacity (flow ceiling);
+  //   3. composites the dab color source-over onto the LIVE pixel (not the
+  //      snapshot), so jittered colors blend at the seams instead of showing a
+  //      hard boundary.
+  // Coverage accumulation is order-independent (commutative), so dab order
+  // doesn't create artifacts.
+  private compositeDabPixel(i: number, cov: number, color: RGB, opacity: number) {
+    const data = this.pixels.data;
+    const mask = this.opts.mask;
+    const p = i * 4;
+    const c = mask ? cov * (mask[i] / 255) : cov;
+    if (c <= 0) return;
+
+    const prevCov = this.strokeAlpha![i] / 255; // accumulated stroke coverage
+    const ceil = opacity;                        // flow/opacity ceiling
+    if (prevCov >= ceil - 1e-4) return;          // ceiling already reached
+
+    if (this.opts.erase) {
+      // Erase: accumulate erase coverage, reduce the SNAPSHOT alpha by it (a
+      // single stroke erases relative to where it started, not compounding).
+      const base = this.snapshot;
+      let newE = prevCov + c * (1 - prevCov);
+      if (newE > ceil) newE = ceil;
+      this.strokeAlpha![i] = Math.round(newE * 255);
+      data[p] = base[p]; data[p + 1] = base[p + 1]; data[p + 2] = base[p + 2];
+      data[p + 3] = Math.round(base[p + 3] * (1 - newE));
+      return;
+    }
+
+    // Accumulate coverage, then derive the alpha `f` to lay this dab over the
+    // live pixel so total stroke coverage reaches `newCov` (capped at ceil).
+    let f = c;
+    let newCov = prevCov + f * (1 - prevCov);
+    if (newCov > ceil) {
+      newCov = ceil;
+      f = prevCov >= 1 ? 0 : (newCov - prevCov) / (1 - prevCov);
+    }
+    if (f <= 0) return;
+    this.strokeAlpha![i] = Math.round(newCov * 255);
+
+    const da = data[p + 3] / 255;
+    const outA = f + da * (1 - f);
+    if (outA <= 0) { data[p] = data[p + 1] = data[p + 2] = data[p + 3] = 0; return; }
+    const invOutA = 1 / outA;
+    const bw = da * (1 - f);
+    // Read the live "behind" color before overwriting.
+    const lr = (SRGB_TO_LINEAR[color.r | 0] * f + SRGB_TO_LINEAR[data[p]] * bw) * invOutA;
+    const lg = (SRGB_TO_LINEAR[color.g | 0] * f + SRGB_TO_LINEAR[data[p + 1]] * bw) * invOutA;
+    const lb = (SRGB_TO_LINEAR[color.b | 0] * f + SRGB_TO_LINEAR[data[p + 2]] * bw) * invOutA;
+    data[p] = linearToSrgbByte(lr);
+    data[p + 1] = linearToSrgbByte(lg);
+    data[p + 2] = linearToSrgbByte(lb);
+    data[p + 3] = Math.round(outA * 255);
+  }
+
   // Composite the accumulated coverage over the snapshot into live pixels,
-  // in linear light, within the current dirty rect.
+  // in linear light, within the current dirty rect. In per-dab mode each dab
+  // already composited itself, so this is a no-op.
   private composite() {
+    if (this.perDab) return;
     if (!this.hasDirty) return;
     const data = this.pixels.data;
     const base = this.snapshot;

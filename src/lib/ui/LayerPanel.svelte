@@ -1,11 +1,63 @@
 <script lang="ts">
   import { editor } from '../stores/editor.svelte';
-  import { createLayer } from '../engine';
+  import { createLayer, type Layer } from '../engine';
+  import { bridge } from '../bridge';
+
+  // Thumbnail size (px). Small, fits the 32px row cell at 2x for crispness.
+  const THUMB = 36;
+
+  // Shared offscreen canvas for downscaling, reused across draws and layers so
+  // we don't allocate a full-document-sized canvas on every stroke (that alloc
+  // + GC was the per-stroke stutter). Resized lazily to the document.
+  let sharedOff: OffscreenCanvas | null = null;
+  function offscreen(dw: number, dh: number): OffscreenCanvas {
+    if (!sharedOff || sharedOff.width !== dw || sharedOff.height !== dh) {
+      sharedOff = new OffscreenCanvas(dw, dh);
+    }
+    return sharedOff;
+  }
+
+  // Svelte action: paint a shrunk preview of the layer's pixels into a <canvas>.
+  // The redraw is DEFERRED to an animation frame and coalesced, so a burst of
+  // pixel edits (rapid strokes) doesn't run a full-document putImageData +
+  // downscale synchronously on each stroke-commit — that was causing a hitch at
+  // the end of every stroke. Preserves aspect ratio; transparent areas show the
+  // CSS checkerboard behind.
+  function thumb(canvas: HTMLCanvasElement, params: { layer: Layer; v: number }) {
+    let layerRef = params.layer;
+    let raf = 0;
+    const draw = () => {
+      raf = 0;
+      const ctx = canvas.getContext('2d');
+      if (!ctx || !layerRef.pixels) return;
+      const dw = editor.doc.width, dh = editor.doc.height;
+      const scale = Math.min(THUMB / dw, THUMB / dh);
+      const w = Math.max(1, Math.round(dw * scale));
+      const h = Math.max(1, Math.round(dh * scale));
+      canvas.width = w; canvas.height = h;
+      const off = offscreen(dw, dh);
+      const octx = off.getContext('2d')!;
+      octx.putImageData(layerRef.pixels, 0, 0);
+      ctx.clearRect(0, 0, w, h);
+      ctx.imageSmoothingEnabled = true;
+      ctx.drawImage(off, 0, 0, w, h);
+    };
+    const schedule = () => { if (!raf) raf = requestAnimationFrame(draw); };
+    schedule();
+    return {
+      update(next: { layer: Layer; v: number }) { layerRef = next.layer; schedule(); },
+      destroy() { if (raf) cancelAnimationFrame(raf); },
+    };
+  }
 
   function addLayer() {
     const layer = createLayer(editor.doc.width, editor.doc.height);
     editor.doc.layers.push(layer);
     editor.doc.activeLayerId = layer.id;
+    // Register the layer's GPU texture immediately. Without this the brush/bucket
+    // region-upload path (updateLayerTextureRegion) silently no-ops on a missing
+    // texture, so painting on a just-created layer wouldn't show up.
+    bridge.uploadLayer(layer.id, layer.pixels!);
   }
 
   function deleteLayer() {
@@ -14,6 +66,7 @@
     const idx = editor.doc.layers.findIndex(l => l.id === id);
     editor.doc.layers.splice(idx, 1);
     editor.doc.activeLayerId = editor.doc.layers.at(-1)?.id ?? null;
+    bridge.removeLayer(id);
   }
 
   function toggleVisible(id: string) {
@@ -31,6 +84,26 @@
   }
 
   function closeCtx() { ctxMenu = null; }
+
+  // Inline rename: which layer is being renamed + its draft text.
+  let renamingId = $state<string | null>(null);
+  let renameText = $state('');
+  function startRename(layerId: string) {
+    const layer = editor.doc.layers.find(l => l.id === layerId);
+    if (!layer) return;
+    renamingId = layerId;
+    renameText = layer.name;
+  }
+  function commitRename() {
+    if (!renamingId) return;
+    const layer = editor.doc.layers.find(l => l.id === renamingId);
+    const name = renameText.trim();
+    if (layer && name) layer.name = name;
+    renamingId = null;
+  }
+  function cancelRename() { renamingId = null; }
+  // Focus + select the input when it mounts.
+  function autofocus(el: HTMLInputElement) { el.focus(); el.select(); }
 
   function ctxMergeDown() {
     closeCtx();
@@ -56,6 +129,11 @@
 {#if ctxMenu}
   <div class="ctx-backdrop" onclick={closeCtx}></div>
   <div class="ctx-menu" style="left:{ctxMenu.x}px; top:{ctxMenu.y}px;">
+    <button class="ctx-item" onclick={() => { const id = ctxMenu!.layerId; closeCtx(); startRename(id); }}>重命名…</button>
+    <button class="ctx-item" onclick={() => { const id = ctxMenu!.layerId; closeCtx(); editor.selectLayerPixels(id); }}>选择图层像素</button>
+    <div class="ctx-sep"></div>
+    <button class="ctx-item" onclick={() => { closeCtx(); editor.openDialog('layer-style'); }}>图层样式…</button>
+    <div class="ctx-sep"></div>
     <button class="ctx-item" onclick={ctxMergeDown} disabled={!canMergeDown()}>向下合并</button>
     <button class="ctx-item" onclick={ctxMergeAll} disabled={editor.doc.layers.length <= 1}>合并全部图层</button>
     <div class="ctx-sep"></div>
@@ -82,7 +160,17 @@
     {#each reversed as layer (layer.id)}
       <div class="layer-item"
            class:active={layer.id === editor.doc.activeLayerId}
-           onclick={() => editor.setActiveLayer(layer.id)}
+           onclick={(e) => {
+             // Ctrl/Cmd+click loads the layer's pixels as a selection (PS style).
+             if (e.ctrlKey || e.metaKey) { editor.selectLayerPixels(layer.id); return; }
+             editor.setActiveLayer(layer.id);
+           }}
+           ondblclick={(e) => {
+             // Don't open the style dialog when double-clicking the eye toggle —
+             // toggling visibility twice shouldn't pop the dialog.
+             if ((e.target as HTMLElement).closest('.eye')) return;
+             editor.setActiveLayer(layer.id); editor.openDialog('layer-style');
+           }}
            oncontextmenu={(e) => onLayerContextMenu(e, layer.id)}
            onkeydown={(e) => { if (e.key === 'Enter') editor.setActiveLayer(layer.id); }}
            role="button" tabindex="0">
@@ -90,8 +178,21 @@
                 onclick={(e) => { e.stopPropagation(); toggleVisible(layer.id); }}>
           {layer.visible ? '👁' : '⊘'}
         </button>
-        <div class="thumb"></div>
-        <span class="name">{layer.name}</span>
+        <div class="thumb"><canvas class="thumb-canvas" use:thumb={{ layer, v: editor.pixelVersion }}></canvas></div>
+        {#if renamingId === layer.id}
+          <input class="name-input" bind:value={renameText} use:autofocus
+                 onclick={(e) => e.stopPropagation()}
+                 ondblclick={(e) => e.stopPropagation()}
+                 onblur={commitRename}
+                 onkeydown={(e) => {
+                   if (e.key === 'Enter') { e.preventDefault(); commitRename(); }
+                   else if (e.key === 'Escape') { e.preventDefault(); cancelRename(); }
+                 }} />
+        {:else}
+          <span class="name"
+                ondblclick={(e) => { e.stopPropagation(); startRename(layer.id); }}
+                role="textbox" tabindex="-1">{layer.name}</span>
+        {/if}
       </div>
     {/each}
   </div>
@@ -126,11 +227,18 @@
     font-size: 12px; width: 20px;
   }
   .thumb {
-    width: 32px; height: 32px;
-    background: repeating-conic-gradient(#808080 0% 25%, #a0a0a0 0% 50%) 0/12px 12px;
-    border: 1px solid var(--border); border-radius: 2px;
+    width: 32px; height: 32px; flex: 0 0 auto;
+    display: flex; align-items: center; justify-content: center;
+    background: repeating-conic-gradient(#808080 0% 25%, #a0a0a0 0% 50%) 0/8px 8px;
+    border: 1px solid var(--border); border-radius: 2px; overflow: hidden;
   }
-  .name { flex: 1; font-size: 12px; }
+  .thumb-canvas { max-width: 100%; max-height: 100%; display: block; }
+  .name { flex: 1; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .name-input {
+    flex: 1; min-width: 0; font-size: 12px;
+    background: var(--bg-primary, #1e1e1e); color: var(--text-primary);
+    border: 1px solid var(--accent); border-radius: 3px; padding: 1px 4px;
+  }
   .layer-actions {
     display: flex; gap: 4px; padding: 8px;
     border-top: 1px solid var(--border);

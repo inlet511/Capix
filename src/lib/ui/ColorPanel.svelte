@@ -1,9 +1,11 @@
 <script lang="ts">
   import { editor } from '../stores/editor.svelte';
+  import { rgbToHsv, hsvToRgb } from '../engine/color';
   import eyedropperIcon from '../../assets/tool-icons/eyedropper.svg?raw';
 
   // HSV picker (SAI/PS style): saturation-value square + hue bar, plus swatches.
   // Edits the foreground color. Kept self-contained (no external color libs).
+  // rgbToHsv / hsvToRgb are shared with the brush color-jitter code (engine/color).
 
   function hexToRgb(hex: string) {
     const v = parseInt(hex.slice(1), 16);
@@ -12,29 +14,6 @@
   function rgbToHex(r: number, g: number, b: number) {
     const h = (n: number) => Math.round(n).toString(16).padStart(2, '0');
     return `#${h(r)}${h(g)}${h(b)}`;
-  }
-  function rgbToHsv(r: number, g: number, b: number) {
-    r /= 255; g /= 255; b /= 255;
-    const max = Math.max(r, g, b), min = Math.min(r, g, b), d = max - min;
-    let h = 0;
-    if (d !== 0) {
-      if (max === r) h = ((g - b) / d) % 6;
-      else if (max === g) h = (b - r) / d + 2;
-      else h = (r - g) / d + 4;
-      h *= 60; if (h < 0) h += 360;
-    }
-    return { h, s: max === 0 ? 0 : d / max, v: max };
-  }
-  function hsvToRgb(h: number, s: number, v: number) {
-    const c = v * s, x = c * (1 - Math.abs(((h / 60) % 2) - 1)), m = v - c;
-    let r = 0, g = 0, b = 0;
-    if (h < 60) { r = c; g = x; }
-    else if (h < 120) { r = x; g = c; }
-    else if (h < 180) { g = c; b = x; }
-    else if (h < 240) { g = x; b = c; }
-    else if (h < 300) { r = x; b = c; }
-    else { r = c; b = x; }
-    return { r: (r + m) * 255, g: (g + m) * 255, b: (b + m) * 255 };
   }
 
   // Local HSV state, synced from the foreground color.
@@ -83,6 +62,18 @@
 
   const hueColor = $derived.by(() => { const c = hsvToRgb(h, 1, 1); return rgbToHex(c.r, c.g, c.b); });
 
+  // Alpha bar (vertical, right of the SV square). Top = opaque (100%), bottom =
+  // transparent (0%). Dragging sets the foreground alpha.
+  let alphaDrag = false;
+  function alphaPos(e: PointerEvent) {
+    const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    const t = Math.max(0, Math.min(1, (e.clientY - r.top) / r.height));
+    editor.foregroundAlpha = 1 - t;
+  }
+  function onAlphaDown(e: PointerEvent) { alphaDrag = true; (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); alphaPos(e); }
+  function onAlphaMove(e: PointerEvent) { if (alphaDrag) alphaPos(e); }
+  function onAlphaUp(e: PointerEvent) { alphaDrag = false; (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId); }
+
   // The SV square can eat a lot of vertical space. Let the user drag a handle
   // below it to shrink/grow its height, freeing room for the swatches. Height
   // is persisted to localStorage; 0/undefined means "auto" (square, 1:1).
@@ -98,7 +89,9 @@
     resizing = true;
     startY = e.clientY;
     // Resolve current rendered height (handles the initial "auto"/square case).
-    const sq = (e.currentTarget as HTMLElement).previousElementSibling as HTMLElement | null;
+    // The SV square now lives inside .sv-row (the handle's previous sibling).
+    const row = (e.currentTarget as HTMLElement).previousElementSibling as HTMLElement | null;
+    const sq = row?.querySelector('.sv') as HTMLElement | null;
     startH = sq ? sq.getBoundingClientRect().height : (svHeight || SV_MIN);
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
     e.preventDefault();
@@ -131,6 +124,19 @@
 
   // Alpha 0-100% ↔ 0-1 (需求10). Applies to the brush/shape foreground.
   const alphaPct = $derived(Math.round(editor.foregroundAlpha * 100));
+  // Alpha as a 2-digit hex byte, appended to HEX / used in rgba().
+  const alphaByte = $derived(Math.round(editor.foregroundAlpha * 255));
+  function alphaHex() { return alphaByte.toString(16).padStart(2, '0'); }
+
+  // Swatch cell size: two presets. Persisted.
+  let swatchSize = $state<'large' | 'small'>(loadSwatchSize());
+  function loadSwatchSize(): 'large' | 'small' {
+    return localStorage.getItem('capix.swatchSize') === 'small' ? 'small' : 'large';
+  }
+  function setSwatchSize(sz: 'large' | 'small') {
+    swatchSize = sz;
+    try { localStorage.setItem('capix.swatchSize', sz); } catch { /* ignore */ }
+  }
 
   // Copy a string to the clipboard (WebView clipboard API; text needs no plugin).
   let copied = $state<string | null>(null);
@@ -139,11 +145,20 @@
     catch { /* clipboard blocked */ }
   }
 
-  const hexStr = $derived(editor.foregroundColor);
-  const rgbStr = $derived(`rgb(${rgb.r}, ${rgb.g}, ${rgb.b})`);
+  // HEX / RGB readouts include the alpha (#RRGGBBAA / rgba(r,g,b,a)).
+  const hexStr = $derived(`${editor.foregroundColor}${alphaHex()}`);
+  const rgbStr = $derived(`rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${editor.foregroundAlpha.toFixed(2)})`);
 
-  // Which format the single input row shows; click the label to toggle.
+  // Which format is shown; click the button to cycle HEX → RGB.
   let fmtMode = $state<'hex' | 'rgb'>('hex');
+
+  // Parse a typed #RRGGBB or #RRGGBBAA, updating color (and alpha if present).
+  function applyHexInput(val: string) {
+    const m = val.trim().match(/^#?([0-9a-fA-F]{6})([0-9a-fA-F]{2})?$/);
+    if (!m) return;
+    editor.foregroundColor = `#${m[1].toLowerCase()}`;
+    if (m[2]) editor.foregroundAlpha = parseInt(m[2], 16) / 255;
+  }
 
   // Screen/canvas eyedropper with magnifier loupe (需求10). Uses the native
   // EyeDropper API when available (Chromium/WebView2 exposes it and it can sample
@@ -184,15 +199,27 @@
             aria-label="屏幕拾色器" onclick={startScreenPick}>{@html eyedropperIcon}</button>
   </div>
 
-  <!-- SV square: background is the pure hue, with white→transparent (left→right)
-       and transparent→black (top→bottom) gradients layered on top.
-       Height is user-resizable via the handle below (0 = auto square). -->
-  <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div class="sv" style="background-color:{hueColor};{svHeight ? `height:${svHeight}px;aspect-ratio:auto;` : ''}"
-       onpointerdown={onSvDown} onpointermove={onSvMove} onpointerup={onSvUp}>
-    <div class="sv-white"></div>
-    <div class="sv-black"></div>
-    <div class="sv-cursor" style="left:{s * 100}%; top:{(1 - v) * 100}%"></div>
+  <!-- SV square + vertical alpha bar on its right. -->
+  <div class="sv-row">
+    <!-- SV square: background is the pure hue, with white→transparent (left→right)
+         and transparent→black (top→bottom) gradients layered on top.
+         Height is user-resizable via the handle below (0 = auto square). -->
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div class="sv" style="background-color:{hueColor};{svHeight ? `height:${svHeight}px;aspect-ratio:auto;` : ''}"
+         onpointerdown={onSvDown} onpointermove={onSvMove} onpointerup={onSvUp}>
+      <div class="sv-white"></div>
+      <div class="sv-black"></div>
+      <div class="sv-cursor" style="left:{s * 100}%; top:{(1 - v) * 100}%"></div>
+    </div>
+    <!-- Vertical alpha slider: a checkerboard shows through the current-color
+         gradient (opaque at top → transparent at bottom), so the track itself
+         reads as "alpha". -->
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div class="alpha-bar" title="不透明度 {alphaPct}%"
+         onpointerdown={onAlphaDown} onpointermove={onAlphaMove} onpointerup={onAlphaUp}>
+      <div class="alpha-fill" style="--fg:{editor.foregroundColor}"></div>
+      <div class="alpha-cursor" style="top:{(1 - editor.foregroundAlpha) * 100}%"></div>
+    </div>
   </div>
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div class="sv-resize" class:resizing title="拖动调整拾色区域高度"
@@ -204,28 +231,21 @@
     <div class="hue-cursor" style="left:{(h / 360) * 100}%"></div>
   </div>
 
-  <!-- HEX / RGB share one row; click the label to switch mode. -->
+  <!-- HEX / RGB share one row; the format toggle is a button (looks clickable).
+       Values include alpha: #RRGGBBAA and rgba(...). -->
   <div class="fmt-row">
-    <button class="fmt-label toggle" title="点击切换 HEX / RGB"
+    <button class="fmt-btn" title="点击切换 HEX / RGB"
             onclick={() => fmtMode = fmtMode === 'hex' ? 'rgb' : 'hex'}>{fmtMode === 'hex' ? 'HEX' : 'RGB'}</button>
     {#if fmtMode === 'hex'}
       <input class="fmt-input" type="text" value={hexStr}
-             onchange={(e) => { const val = (e.currentTarget as HTMLInputElement).value; if (/^#[0-9a-fA-F]{6}$/.test(val)) editor.foregroundColor = val; }} />
+             onchange={(e) => applyHexInput((e.currentTarget as HTMLInputElement).value)} />
       <button class="copy" class:done={copied === hexStr} title="复制 HEX" onclick={() => copy(hexStr)}>{copied === hexStr ? '✓' : '⧉'}</button>
     {:else}
       <input class="rgb-input" type="number" min="0" max="255" value={rgb.r} onchange={(e) => setR(+(e.currentTarget as HTMLInputElement).value)} />
       <input class="rgb-input" type="number" min="0" max="255" value={rgb.g} onchange={(e) => setG(+(e.currentTarget as HTMLInputElement).value)} />
       <input class="rgb-input" type="number" min="0" max="255" value={rgb.b} onchange={(e) => setB(+(e.currentTarget as HTMLInputElement).value)} />
-      <button class="copy" class:done={copied === rgbStr} title="复制 RGB" onclick={() => copy(rgbStr)}>{copied === rgbStr ? '✓' : '⧉'}</button>
+      <button class="copy" class:done={copied === rgbStr} title="复制 RGBA" onclick={() => copy(rgbStr)}>{copied === rgbStr ? '✓' : '⧉'}</button>
     {/if}
-  </div>
-
-  <!-- Alpha row: opacity for the brush/shape foreground -->
-  <div class="fmt-row">
-    <span class="fmt-label">A</span>
-    <input class="alpha-range" type="range" min="0" max="100" value={alphaPct}
-           oninput={(e) => editor.foregroundAlpha = +(e.currentTarget as HTMLInputElement).value / 100} />
-    <span class="alpha-val">{alphaPct}%</span>
   </div>
 
   <!-- Swatch group tabs: switch between palettes, add / rename / delete groups. -->
@@ -240,10 +260,13 @@
     {#if editor.swatchGroups.length > 1}
       <button class="group-del" title="删除当前色板组" onclick={() => editor.removeSwatchGroup(editor.activeSwatchGroup)}>🗑</button>
     {/if}
+    <!-- Swatch cell size toggle (large / small). -->
+    <button class="size-toggle" title="切换色格大小"
+            onclick={() => setSwatchSize(swatchSize === 'large' ? 'small' : 'large')}>{swatchSize === 'large' ? '▣' : '▦'}</button>
   </div>
 
   <!-- Swatches of the active group -->
-  <div class="swatches">
+  <div class="swatches" class:small={swatchSize === 'small'}>
     {#each editor.swatches as c}
       <!-- svelte-ignore a11y_no_static_element_interactions a11y_click_events_have_key_events -->
       <div class="sw" style="background:{c}" title={c}
@@ -259,7 +282,15 @@
 
 <style>
   .color-panel { padding: 10px; display: flex; flex-direction: column; gap: 8px; }
-  .sv { position: relative; width: 100%; aspect-ratio: 1; border-radius: 4px; cursor: crosshair; touch-action: none; overflow: hidden; }
+  .sv-row { display: flex; gap: 8px; align-items: stretch; }
+  .sv { position: relative; flex: 1; aspect-ratio: 1; border-radius: 4px; cursor: crosshair; touch-action: none; overflow: hidden; }
+  /* Vertical alpha bar: checkerboard base + current-color gradient on top. */
+  .alpha-bar { position: relative; width: 16px; flex: 0 0 auto; border-radius: 4px;
+    cursor: ns-resize; touch-action: none; overflow: hidden;
+    background: repeating-conic-gradient(#808080 0% 25%, #c0c0c0 0% 50%) 0 / 8px 8px; }
+  .alpha-fill { position: absolute; inset: 0; background: linear-gradient(to bottom, var(--fg), transparent); }
+  .alpha-cursor { position: absolute; left: -2px; right: -2px; height: 3px; margin-top: -1.5px;
+    background: #fff; border: 1px solid #000; border-radius: 2px; pointer-events: none; }
   .sv-white, .sv-black { position: absolute; inset: 0; }
   .sv-white { background: linear-gradient(to right, #fff, transparent); }
   .sv-black { background: linear-gradient(to top, #000, transparent); }
@@ -283,17 +314,17 @@
   .sv-resize::after { content: ''; width: 28px; height: 3px; border-radius: 2px; background: var(--border); }
   .sv-resize:hover::after, .sv-resize.resizing::after { background: var(--accent); }
   .fmt-row { display: flex; align-items: center; gap: 4px; }
-  .fmt-label { width: 30px; color: var(--text-secondary); font-size: 10px; font-family: monospace; }
-  .fmt-label.toggle { background: none; border: none; padding: 0; text-align: left; cursor: pointer; }
-  .fmt-label.toggle:hover { color: var(--text-primary); }
+  /* HEX/RGB toggle styled as a clear button so users know it's clickable. */
+  .fmt-btn { width: 38px; flex: 0 0 auto; background: var(--bg-tertiary);
+    border: 1px solid var(--border); border-radius: 3px; color: var(--text-primary);
+    font-size: 10px; font-family: monospace; padding: 3px 0; cursor: pointer; text-align: center; }
+  .fmt-btn:hover { border-color: var(--accent); color: var(--text-active); background: var(--accent); }
   .fmt-input { flex: 1; background: var(--bg-tertiary); border: 1px solid var(--border);
     border-radius: 3px; color: var(--text-primary); font-size: 11px; padding: 3px 6px; font-family: monospace; min-width: 0; }
   .rgb-input { width: 0; flex: 1; background: var(--bg-tertiary); border: 1px solid var(--border);
     border-radius: 3px; color: var(--text-primary); font-size: 11px; padding: 3px 2px; text-align: center;
     appearance: textfield; -moz-appearance: textfield; }
   .rgb-input::-webkit-inner-spin-button, .rgb-input::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
-  .alpha-range { flex: 1; min-width: 0; }
-  .alpha-val { width: 34px; text-align: right; color: var(--text-secondary); font-size: 10px; font-family: monospace; }
   .copy { width: 22px; background: var(--bg-tertiary); border: 1px solid var(--border);
     border-radius: 3px; color: var(--text-secondary); cursor: pointer; font-size: 11px; padding: 3px 0; flex: 0 0 auto; }
   .copy:hover { color: var(--text-primary); border-color: var(--accent); }
@@ -316,10 +347,14 @@
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .group-tab:hover { color: var(--text-primary); }
   .group-tab.active { background: var(--accent); color: var(--text-active); border-color: var(--accent); }
-  .group-add, .group-del { background: var(--bg-tertiary); border: 1px solid var(--border); border-radius: 3px;
+  .group-add, .group-del, .size-toggle { background: var(--bg-tertiary); border: 1px solid var(--border); border-radius: 3px;
     color: var(--text-secondary); font-size: 11px; padding: 2px 6px; cursor: pointer; line-height: 1; }
-  .group-add:hover, .group-del:hover { color: var(--text-primary); border-color: var(--accent); }
+  .group-add:hover, .group-del:hover, .size-toggle:hover { color: var(--text-primary); border-color: var(--accent); }
+  /* Push the size toggle to the right edge of the tabs row. */
+  .size-toggle { margin-left: auto; }
   .swatches { display: grid; grid-template-columns: repeat(8, 1fr); gap: 3px; min-height: 20px; }
+  /* Small preset: more columns → smaller cells. */
+  .swatches.small { grid-template-columns: repeat(12, 1fr); gap: 2px; }
   .sw { aspect-ratio: 1; border: 1px solid var(--border); border-radius: 3px; cursor: pointer; }
   /* Trailing add cell: dashed empty slot with a plus sign. */
   .sw-add { display: flex; align-items: center; justify-content: center; padding: 0;

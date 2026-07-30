@@ -34,7 +34,7 @@
     <div class="dlg-main">
       <div class="cats">
         <button class:sel={cat === 'general'} onclick={() => cat = 'general'}>常规</button>
-        <button class:sel={cat === 'brushes'} onclick={() => cat = 'brushes'}>笔头</button>
+        <button class:sel={cat === 'brushes'} onclick={() => cat = 'brushes'}>笔形</button>
         <button class:sel={cat === 'interface'} onclick={() => cat = 'interface'}>界面</button>
       </div>
       <div class="cat-body">
@@ -43,14 +43,14 @@
           <div class="row"><NumberField label="宽度" unit="px" min={1} max={16000} bind:value={defaultDocW} /></div>
           <div class="row"><NumberField label="高度" unit="px" min={1} max={16000} bind:value={defaultDocH} /></div>
         {:else if cat === 'brushes'}
-          <div class="grp-title">笔头素材目录</div>
-          <p class="desc">把黑白 PNG 放入此目录，即可作为自定义笔头出现在画笔下拉中（白色=不透明）。</p>
+          <div class="grp-title">笔形素材目录</div>
+          <p class="desc">把黑白 PNG 放入此目录，即可作为自定义笔形出现在画笔笔形选择中（白色=不透明）。</p>
           <div class="path">{brushDir}</div>
           <div class="row btns">
             <button class="btn" onclick={openBrushFolder}>打开目录</button>
             <button class="btn" onclick={refreshHeads}>重新扫描</button>
           </div>
-          <div class="desc">当前已加载 {editor.brushHeads.length} 个自定义笔头。</div>
+          <div class="desc">当前已加载 {editor.brushHeads.length} 个自定义笔形。</div>
         {:else if cat === 'interface'}
           <div class="grp-title">主题强调色</div>
           <div class="row">

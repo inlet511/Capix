@@ -70,6 +70,10 @@ export async function openImageAsDocument(path: string): Promise<void> {
   const img = decodeImageBuffer(buf);
   const doc = createDocumentFromLayer(img.width, img.height, img.pixels, baseName(path));
   editor.replaceDocument(doc);
+  // Remember the source image so "保存" can offer to overwrite it (with confirm)
+  // until the user saves a .capix. Clear any prior .capix path.
+  editor.currentPath = null;
+  editor.imagePath = path;
 }
 
 // Prompt for a file and open it as a NEW document (replacing current). If the
@@ -106,27 +110,37 @@ export async function guardUnsaved(proceed: () => void | Promise<void>): Promise
   );
 }
 
-// Flatten all visible layers into one RGBA buffer (linear-space source-over).
+// Source-over composite one document-sized RGBA source into `out` (both linear
+// via straight-alpha; matches the GPU blend). `op` scales the source alpha.
+function compositeInto(out: Uint8ClampedArray, src: Uint8ClampedArray, op: number) {
+  for (let i = 0; i < out.length; i += 4) {
+    const sa = (src[i + 3] / 255) * op;
+    if (sa <= 0) continue;
+    const da = out[i + 3] / 255;
+    const outA = sa + da * (1 - sa);
+    if (outA <= 0) continue;
+    const invA = 1 / outA;
+    out[i] = (src[i] * sa + out[i] * da * (1 - sa)) * invA;
+    out[i + 1] = (src[i + 1] * sa + out[i + 1] * da * (1 - sa)) * invA;
+    out[i + 2] = (src[i + 2] * sa + out[i + 2] * da * (1 - sa)) * invA;
+    out[i + 3] = Math.round(outA * 255);
+  }
+}
+
+// Flatten all visible layers into one RGBA buffer (straight-alpha source-over).
+// Layer styles are composited around each layer: fx-below (drop shadow / outer
+// glow) behind it, fx-above (stroke / color overlay) in front — matching the
+// on-screen draw order in Canvas.svelte so exports look like the canvas.
 export function compositeAllLayers(): Uint8ClampedArray {
   const w = editor.doc.width;
   const h = editor.doc.height;
   const out = new Uint8ClampedArray(w * h * 4);
   for (const layer of editor.doc.layers) {
     if (!layer.visible || !layer.pixels) continue;
-    const src = layer.pixels.data;
     const op = layer.opacity;
-    for (let i = 0; i < out.length; i += 4) {
-      const sa = (src[i + 3] / 255) * op;
-      if (sa <= 0) continue;
-      const da = out[i + 3] / 255;
-      const outA = sa + da * (1 - sa);
-      if (outA <= 0) continue;
-      const invA = 1 / outA;
-      out[i] = (src[i] * sa + out[i] * da * (1 - sa)) * invA;
-      out[i + 1] = (src[i + 1] * sa + out[i + 1] * da * (1 - sa)) * invA;
-      out[i + 2] = (src[i + 2] * sa + out[i + 2] * da * (1 - sa)) * invA;
-      out[i + 3] = Math.round(outA * 255);
-    }
+    if (layer._fxBelow) compositeInto(out, layer._fxBelow.data, op);
+    compositeInto(out, layer.pixels.data, op);
+    if (layer._fxAbove) compositeInto(out, layer._fxAbove.data, op);
   }
   return out;
 }

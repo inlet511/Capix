@@ -1,5 +1,7 @@
 export { createDocument, createLayer, createLayerFromPixels } from './document';
-export type { Document, Layer, BlendMode } from './document';
+export type { Document, Layer, BlendMode, LayerStyle } from './document';
+export { buildEffectTextures, hasActiveStyle } from './layer-effects';
+export type { EffectTextures } from './layer-effects';
 export { HistoryManager } from './history';
 export type { Command } from './history';
 export { SRGB_TO_LINEAR, linearToSrgbByte } from './color';

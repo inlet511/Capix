@@ -191,12 +191,22 @@
       // buffer and the layer (with its hole) stays put; otherwise the whole
       // active layer follows the drag offset.
       const layerFollows = (id: string) => !float && pendingFloats.length === 0 && id === activeId;
-      const list = editor.doc.layers.map(l => ({
-        id: l.id, visible: l.visible,
-        opacity: l.opacity, blendMode: 0,
-        offsetX: layerFollows(l.id) ? editor.moveOffsetX : 0,
-        offsetY: layerFollows(l.id) ? editor.moveOffsetY : 0,
-      }));
+      // Build the draw list, wrapping any styled layer with its baked effect
+      // textures: fx-below behind it (drop shadow / outer glow), fx-above in
+      // front (stroke / color overlay). Effects share the layer's opacity,
+      // visibility, and move offset so they track drags and layer opacity.
+      const list: { id: string; visible: boolean; opacity: number; blendMode: number; offsetX: number; offsetY: number }[] = [];
+      for (const l of editor.doc.layers) {
+        const ox = layerFollows(l.id) ? editor.moveOffsetX : 0;
+        const oy = layerFollows(l.id) ? editor.moveOffsetY : 0;
+        if (l._fxBelow) {
+          list.push({ id: editor.fxBelowId(l.id), visible: l.visible, opacity: l.opacity, blendMode: 0, offsetX: ox, offsetY: oy });
+        }
+        list.push({ id: l.id, visible: l.visible, opacity: l.opacity, blendMode: 0, offsetX: ox, offsetY: oy });
+        if (l._fxAbove) {
+          list.push({ id: editor.fxAboveId(l.id), visible: l.visible, opacity: l.opacity, blendMode: 0, offsetX: ox, offsetY: oy });
+        }
+      }
       if (float) {
         // Draw the floating selection directly above the active layer.
         const idx = list.findIndex(l => l.id === activeId);
@@ -806,6 +816,9 @@
   // three paint with identical dynamics.
   function currentStrokeOptions(): StrokeOptions {
     const pencil = editor.activeTool === 'pencil';
+    // Jitter is a brush-only feature; pencil/eraser ignore the dynamics so their
+    // classic behavior is unchanged.
+    const brush = editor.activeTool === 'brush';
     return {
       size: editor.brushSize,
       hardness: pencil ? 100 : editor.brushHardness,
@@ -817,6 +830,14 @@
       pencil,
       opacity: editor.foregroundAlpha,
       stamp: pencil ? null : editor.activeBrushStamp,
+      positionJitter: brush ? editor.brushPositionJitter : 0,
+      sizeJitter: brush ? editor.brushSizeJitter : 0,
+      sizePositionLink: brush ? editor.brushSizePositionLink : 0,
+      angleJitter: brush ? editor.brushAngleJitter : 0,
+      hueJitter: brush ? editor.brushHueJitter : 0,
+      saturationJitter: brush ? editor.brushSaturationJitter : 0,
+      brightnessJitter: brush ? editor.brushBrightnessJitter : 0,
+      opacityJitter: brush ? editor.brushOpacityJitter : 0,
     };
   }
 

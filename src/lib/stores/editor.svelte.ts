@@ -1,5 +1,8 @@
 import { createDocument, HistoryManager } from '../engine';
-import type { Document, Layer, Command } from '../engine';
+import type { Document, Layer, Command, LayerStyle } from '../engine';
+import { buildEffectTextures, hasActiveStyle } from '../engine/layer-effects';
+import { solidFill } from '../engine/fill';
+import { hexToRgb } from '../engine/stroke';
 import {
   beginPixelEdit, commit as commitPixelEdit, type PixelEditToken,
 } from '../engine/history-pixels';
@@ -42,6 +45,23 @@ function reblitSource(
   }
 }
 
+// A saved brush-dynamics preset. Deliberately excludes the brush head (round/
+// square/custom) — heads are picked separately from dynamics (用户需求).
+export interface BrushPreset {
+  label: string;
+  size: number;
+  hardness: number;
+  spacing: number;
+  positionJitter: number;
+  sizeJitter: number;
+  sizePositionLink: number;
+  angleJitter: number;
+  hueJitter: number;
+  saturationJitter: number;
+  brightnessJitter: number;
+  opacityJitter: number;
+}
+
 class EditorState {
   // doc always holds a valid Document (a 1×1 placeholder when nothing is open)
   // so the ~9 consumers never null-check. `hasDocument` is the real "is a file
@@ -51,6 +71,11 @@ class EditorState {
   // Filesystem path of the currently-open .capix (for plain Save; null = never
   // saved, so Save falls back to Save-As). 需求3.
   currentPath = $state<string | null>(null);
+  // Filesystem path of the plain image (png/jpg/…) this document was opened
+  // from, if any. Lets "保存" default to overwriting that original image (with a
+  // confirm) until the user has saved a .capix. Cleared once a .capix path is
+  // set or a new/replaced document has no source image.
+  imagePath = $state<string | null>(null);
   history = new HistoryManager();
   zoom = $state(1);
   panX = $state(0);
@@ -518,6 +543,72 @@ class EditorState {
   brushSpacing = $state(0);      // 0 = auto (hardness-derived); >0 = fraction override
   pencilShape = $state<'round' | 'square'>('round');
 
+  // Brush dynamics / jitter. Wired into StrokeOptions via
+  // Canvas.currentStrokeOptions and the brush_stroke command.
+  // positionJitter is a RADIUS IN PIXELS; the rest are 0..1 (0 = off). Color
+  // jitter is split into independent HSV channels applied to the foreground.
+  brushPositionJitter = $state(0);   // px radius R
+  brushSizeJitter = $state(0);       // 0..1 random size reduction
+  brushSizePositionLink = $state(0); // 0..1 link size jitter to position offset
+  brushAngleJitter = $state(0);
+  brushHueJitter = $state(0);
+  brushSaturationJitter = $state(0);
+  brushBrightnessJitter = $state(0);
+  brushOpacityJitter = $state(0);
+
+  // Brush dynamics presets, persisted to 'capix.brushPresets'. A preset stores
+  // the dynamics + size/hardness/spacing, but NOT the brush head (per user:
+  // heads are chosen separately from dynamics). Applying a preset leaves the
+  // current head untouched.
+  brushPresets = $state<BrushPreset[]>([]);
+  loadBrushPresets() {
+    try {
+      const raw = localStorage.getItem('capix.brushPresets');
+      if (raw) this.brushPresets = JSON.parse(raw);
+    } catch { /* ignore */ }
+  }
+  private saveBrushPresets() {
+    try { localStorage.setItem('capix.brushPresets', JSON.stringify(this.brushPresets)); } catch { /* ignore */ }
+  }
+  // Snapshot the current dynamics into a named preset (head excluded).
+  addBrushPreset(label: string) {
+    const name = label.trim() || `笔触 ${this.brushPresets.length + 1}`;
+    const preset: BrushPreset = {
+      label: name,
+      size: this.brushSize,
+      hardness: this.brushHardness,
+      spacing: this.brushSpacing,
+      positionJitter: this.brushPositionJitter,
+      sizeJitter: this.brushSizeJitter,
+      sizePositionLink: this.brushSizePositionLink,
+      angleJitter: this.brushAngleJitter,
+      hueJitter: this.brushHueJitter,
+      saturationJitter: this.brushSaturationJitter,
+      brightnessJitter: this.brushBrightnessJitter,
+      opacityJitter: this.brushOpacityJitter,
+    };
+    this.brushPresets = [...this.brushPresets, preset];
+    this.saveBrushPresets();
+  }
+  removeBrushPreset(index: number) {
+    this.brushPresets = this.brushPresets.filter((_, i) => i !== index);
+    this.saveBrushPresets();
+  }
+  // Apply a preset's dynamics (does NOT change the selected brush head).
+  applyBrushPreset(p: BrushPreset) {
+    this.brushSize = p.size;
+    this.brushHardness = p.hardness;
+    this.brushSpacing = p.spacing;
+    this.brushPositionJitter = p.positionJitter;
+    this.brushSizeJitter = p.sizeJitter ?? 0;
+    this.brushSizePositionLink = p.sizePositionLink ?? 0;
+    this.brushAngleJitter = p.angleJitter;
+    this.brushHueJitter = p.hueJitter;
+    this.brushSaturationJitter = p.saturationJitter;
+    this.brushBrightnessJitter = p.brightnessJitter;
+    this.brushOpacityJitter = p.opacityJitter;
+  }
+
   // Unsaved-changes flag. Set on every committed pixel edit and structural
   // change; cleared on replaceDocument and after a successful .capix save. The
   // menu's "open" flow reads it to prompt before discarding.
@@ -580,6 +671,11 @@ class EditorState {
   private _selection: SelectionMask | null = null;
   selectionVersion = $state(0);
 
+  // Bumped whenever any layer's pixels change (commits, merges, transforms,
+  // structural rebuilds). Layer-panel thumbnails read it to know when to
+  // recompute — the pixel buffers themselves live off the reactive graph.
+  pixelVersion = $state(0);
+
   get selection(): SelectionMask | null { return this._selection; }
   // Reads selectionVersion so reactive consumers (e.g. menu enabled-state)
   // re-run when the mask changes — _selection itself is off the reactive graph.
@@ -605,6 +701,20 @@ class EditorState {
 
   selectAll() {
     this.setSelection(maskSelectAll(this.doc.width, this.doc.height));
+  }
+
+  // Load a layer's pixel coverage as the selection (Ctrl+click a layer, PS
+  // style): the selection mask copies the layer's ALPHA channel, so opaque
+  // pixels are fully selected and semi-transparent pixels are partially
+  // selected. A fully-transparent layer yields no selection.
+  selectLayerPixels(layerId: string = this.doc.activeLayerId ?? '') {
+    const layer = this.doc.layers.find(l => l.id === layerId);
+    if (!layer?.pixels) return;
+    const w = this.doc.width, h = this.doc.height;
+    const mask = { data: new Uint8Array(w * h), width: w, height: h };
+    const src = layer.pixels.data;
+    for (let i = 0; i < mask.data.length; i++) mask.data[i] = src[i * 4 + 3];
+    this.setSelection(mask); // empty (all-transparent) collapses to null in setSelection
   }
 
   // Translate the current selection by (dx, dy) doc pixels so the marching ants
@@ -645,12 +755,29 @@ class EditorState {
     }, layer);
   }
 
+  // Fill the selection (or the whole layer when nothing is selected) with the
+  // foreground color at the foreground alpha. Undoable. Bound to Alt+Delete
+  // (like Photoshop's "fill with foreground color"). Respects mask coverage.
+  fillForeground() {
+    const layer = this.activeLayer;
+    if (!layer || !layer.pixels || layer.locked) return;
+    const mask = this.selectionData;
+    const color = hexToRgb(this.foregroundColor);
+    const alpha = Math.round(this.foregroundAlpha * 255);
+    this.recordPixelEdit('填充前景色', () => {
+      solidFill(layer.pixels!, this.doc.width, this.doc.height, color, alpha, mask);
+      bridge.uploadLayer(layer.id, layer.pixels!);
+      // A styled layer's baked effects depend on its pixels — rebuild them.
+      this.rebuildLayerEffects(layer.id);
+    }, layer);
+  }
+
   execute(cmd: Command) {
     this.history.execute(cmd, this.doc);
   }
 
-  undo() { this.history.undo(this.doc); }
-  redo() { this.history.redo(this.doc); }
+  undo() { this.history.undo(this.doc); this.pixelVersion++; }
+  redo() { this.history.redo(this.doc); this.pixelVersion++; }
 
   // ---- Pixel-edit history (single line for every tool) -------------------
   // Snapshot the active layer before a pixel edit. Pass the returned token to
@@ -664,7 +791,13 @@ class EditorState {
   // reversible region-snapshot command onto the history stack.
   commitPixelEdit(token: PixelEditToken | null, description: string) {
     const cmd = commitPixelEdit(this.doc, token, description);
-    if (cmd) { this.history.push(cmd); this.dirty = true; }
+    if (cmd) {
+      this.history.push(cmd);
+      this.dirty = true;
+      this.pixelVersion++; // refresh layer-panel thumbnails
+      // If the edited layer carries styles, its baked effects are now stale.
+      if (token) this.rebuildLayerEffects(token.layerId);
+    }
   }
 
   // One-shot helper for the command/scripted path: snapshot, run the mutation,
@@ -678,6 +811,50 @@ class EditorState {
 
   setActiveLayer(id: string) {
     this.doc.activeLayerId = id;
+  }
+
+  // ---- Layer styles (投影/描边/外发光/颜色叠加) --------------------------
+  // Ids of the synthetic effect textures for a layer (drawn behind / in front).
+  fxBelowId(layerId: string) { return `${layerId}__fxbelow`; }
+  fxAboveId(layerId: string) { return `${layerId}__fxabove`; }
+
+  // Replace a layer's style and rebuild its baked effect textures. Passing null
+  // clears the style (and frees its effect textures).
+  setLayerStyle(layerId: string, style: LayerStyle | null) {
+    const layer = this.doc.layers.find(l => l.id === layerId);
+    if (!layer) return;
+    layer.style = style;
+    this.rebuildLayerEffects(layerId);
+    this.dirty = true;
+  }
+
+  // Recompute a layer's effect textures from its pixels + style and push them to
+  // the GPU under the synthetic fx texture ids. No-op (and frees textures) when
+  // the layer has no active style. Called after style edits, pixel commits, and
+  // structural changes that alter the layer's pixels.
+  rebuildLayerEffects(layerId: string) {
+    const layer = this.doc.layers.find(l => l.id === layerId);
+    if (!layer) return;
+    if (!hasActiveStyle(layer.style)) {
+      if (layer._fxBelow || layer._fxAbove) {
+        layer._fxBelow = null; layer._fxAbove = null;
+        bridge.removeLayer(this.fxBelowId(layerId));
+        bridge.removeLayer(this.fxAboveId(layerId));
+      }
+      return;
+    }
+    const { below, above } = buildEffectTextures(layer.pixels, layer.style);
+    layer._fxBelow = below;
+    layer._fxAbove = above;
+    if (below) bridge.uploadLayer(this.fxBelowId(layerId), below);
+    else bridge.removeLayer(this.fxBelowId(layerId));
+    if (above) bridge.uploadLayer(this.fxAboveId(layerId), above);
+    else bridge.removeLayer(this.fxAboveId(layerId));
+  }
+
+  // Rebuild effects for every layer that has a style — used after load / resize.
+  rebuildAllLayerEffects() {
+    for (const l of this.doc.layers) if (hasActiveStyle(l.style)) this.rebuildLayerEffects(l.id);
   }
 
   // Composite two layers (src over dst) into dst's pixel buffer.
@@ -825,6 +1002,10 @@ class EditorState {
     for (const layer of this.doc.layers) {
       if (layer.pixels) bridge.uploadLayer(layer.id, layer.pixels);
     }
+    // Re-bake layer effects against the (possibly resized) pixels and re-upload
+    // their textures — covers resize, transforms, and freshly-loaded documents.
+    this.rebuildAllLayerEffects();
+    this.pixelVersion++; // refresh thumbnails after structural changes
     this.resetView();
     this.dirty = true;
   }
@@ -836,6 +1017,10 @@ class EditorState {
     const oldIds = this.doc.layers.map(l => l.id);
     this.doc = newDoc;
     this.hasDocument = true;
+    // Fresh document: forget prior save targets. Callers (openCapix /
+    // openImageAsDocument) set currentPath / imagePath again afterwards.
+    this.currentPath = null;
+    this.imagePath = null;
     this.clearSelection();
     this.history.clear();
     this.rebuildAfterStructuralChange(oldIds);

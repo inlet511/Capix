@@ -164,8 +164,17 @@ def({
     spacing: { type: 'number', description: '间距（直径的比例 0-1，0=自动）' },
     pencil: { type: 'boolean', description: '铅笔模式（硬边无抗锯齿），默认 false' },
     opacity: { type: 'number', description: '笔迹不透明度 0-1，默认当前前景不透明度' },
+    positionJitter: { type: 'number', description: '位置抖动半径 R（像素），落点在半径 R 内随机偏移，默认当前设置' },
+    sizeJitter: { type: 'number', description: '大小抖动 0-1，每 dab 随机缩小，默认当前设置' },
+    sizePositionLink: { type: 'number', description: '大小-位置关联 0-1：0=大小纯随机，1=大小缩减与离中心偏移成正比，默认当前设置' },
+    angleJitter: { type: 'number', description: '角度抖动 0-1，笔头随机旋转（仅方形/图章），默认当前设置' },
+    hueJitter: { type: 'number', description: '色相抖动 0-1，在前景色相基础上随机偏移，默认当前设置' },
+    saturationJitter: { type: 'number', description: '饱和度抖动 0-1，默认当前设置' },
+    brightnessJitter: { type: 'number', description: '亮度抖动 0-1，默认当前设置' },
+    opacityJitter: { type: 'number', description: '透明度抖动 0-1，每 dab 随机降低不透明度，默认当前设置' },
   },
-  handler: ({ points, size, hardness, color, erase = false, brushType, spacing, pencil = false, opacity }) => {
+  handler: ({ points, size, hardness, color, erase = false, brushType, spacing, pencil = false, opacity,
+              positionJitter, sizeJitter, sizePositionLink, angleJitter, hueJitter, saturationJitter, brightnessJitter, opacityJitter }) => {
     const layer = requireActiveLayer();
     if (!Array.isArray(points) || points.length === 0)
       throw new Error('points 必须是非空数组');
@@ -182,6 +191,15 @@ def({
           spacing: spacing ?? editor.brushSpacing,
           pencil: !!pencil,
           opacity: opacity ?? editor.foregroundAlpha,
+          stamp: pencil ? null : editor.activeBrushStamp,
+          positionJitter: pencil ? 0 : (positionJitter ?? editor.brushPositionJitter),
+          sizeJitter: pencil ? 0 : (sizeJitter ?? editor.brushSizeJitter),
+          sizePositionLink: pencil ? 0 : (sizePositionLink ?? editor.brushSizePositionLink),
+          angleJitter: pencil ? 0 : (angleJitter ?? editor.brushAngleJitter),
+          hueJitter: pencil ? 0 : (hueJitter ?? editor.brushHueJitter),
+          saturationJitter: pencil ? 0 : (saturationJitter ?? editor.brushSaturationJitter),
+          brightnessJitter: pencil ? 0 : (brightnessJitter ?? editor.brushBrightnessJitter),
+          opacityJitter: pencil ? 0 : (opacityJitter ?? editor.brushOpacityJitter),
         },
       );
       stroke.begin(points[0].x, points[0].y);
@@ -487,6 +505,18 @@ def({
   },
 });
 
+def({
+  name: 'select_layer_pixels',
+  description: '将某图层的像素范围载入为选区（像 PS 里 Ctrl+点击图层）：选区覆盖度取该图层的 alpha，半透明像素为部分选择。全透明图层则无选区。',
+  params: {
+    id: { type: 'string', description: '图层 id，默认激活图层' },
+  },
+  handler: ({ id }) => {
+    editor.selectLayerPixels(id ?? editor.doc.activeLayerId ?? '');
+    return { hasSelection: editor.hasSelection };
+  },
+});
+
 // ---- History -------------------------------------------------------------
 
 def({
@@ -579,6 +609,31 @@ def({
     if (name !== undefined) layer.name = name;
     return { id: layer.id, visible: layer.visible, opacity: layer.opacity,
              locked: layer.locked, name: layer.name };
+  },
+});
+
+def({
+  name: 'set_layer_style',
+  description: '设置图层样式（投影/外发光/描边/颜色叠加）。传入的效果对象会合并进当前样式；未传的效果保持不变。传 style:null 清除全部样式。',
+  params: {
+    id: { type: 'string', description: '图层 id，默认激活图层' },
+    dropShadow: { type: 'object', description: '投影 {enabled,color(hex),opacity 0-1,offsetX,offsetY,blur}' },
+    outerGlow: { type: 'object', description: '外发光 {enabled,color,opacity,blur,spread 0-1}' },
+    stroke: { type: 'object', description: '描边 {enabled,color,opacity,width,position:outer|inner|center}' },
+    colorOverlay: { type: 'object', description: '颜色叠加 {enabled,color,opacity}' },
+    clear: { type: 'boolean', description: '为 true 时清除全部样式' },
+  },
+  handler: ({ id, dropShadow, outerGlow, stroke, colorOverlay, clear }) => {
+    const layer = editor.doc.layers.find(l => l.id === (id ?? editor.doc.activeLayerId));
+    if (!layer) throw new Error('找不到图层');
+    if (clear) { editor.setLayerStyle(layer.id, null); return { id: layer.id, style: null }; }
+    const merged = { ...(layer.style ?? {}) } as Record<string, unknown>;
+    if (dropShadow !== undefined) merged.dropShadow = { ...(layer.style?.dropShadow ?? {}), ...dropShadow };
+    if (outerGlow !== undefined) merged.outerGlow = { ...(layer.style?.outerGlow ?? {}), ...outerGlow };
+    if (stroke !== undefined) merged.stroke = { ...(layer.style?.stroke ?? {}), ...stroke };
+    if (colorOverlay !== undefined) merged.colorOverlay = { ...(layer.style?.colorOverlay ?? {}), ...colorOverlay };
+    editor.setLayerStyle(layer.id, merged as import('./document').LayerStyle);
+    return { id: layer.id, style: layer.style };
   },
 });
 

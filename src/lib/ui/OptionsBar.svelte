@@ -1,6 +1,8 @@
 <script lang="ts">
   import { editor } from '../stores/editor.svelte';
   import NumberField from './NumberField.svelte';
+  import BrushHeadPicker from './BrushHeadPicker.svelte';
+  import BrushDynamicsPanel from './BrushDynamicsPanel.svelte';
 </script>
 
 <div class="options-bar">
@@ -9,41 +11,18 @@
     <div class="divider"></div>
     <NumberField label="硬度" unit="%" min={0} max={100} slider bind:value={editor.brushHardness} />
     <div class="divider"></div>
-    <div class="option">
-      <label for="brush-head">笔头</label>
-      <select id="brush-head" class="select"
-              value={editor.brushHeadId || `proc:${editor.brushType}`}
-              onchange={(e) => {
-                const val = (e.currentTarget as HTMLSelectElement).value;
-                if (val.startsWith('proc:')) { editor.brushHeadId = ''; editor.brushType = val.slice(5) as 'round' | 'square'; }
-                else editor.brushHeadId = val;
-              }}>
-        <option value="proc:round">圆形</option>
-        <option value="proc:square">方形</option>
-        {#if editor.brushHeads.length > 0}
-          <optgroup label="自定义笔头">
-            {#each editor.brushHeads as bh}
-              <option value={bh.name}>{bh.name}</option>
-            {/each}
-          </optgroup>
-        {/if}
-      </select>
-      {#if editor.brushHeadId}
-        {@const head = editor.brushHeads.find(b => b.name === editor.brushHeadId)}
-        {#if head}<img class="head-preview" src={head.thumb} alt={head.name} title={head.name} />{/if}
-      {/if}
-    </div>
+    <BrushHeadPicker />
+    {#if editor.activeTool === 'brush'}
+      <div class="divider"></div>
+      <BrushDynamicsPanel />
+    {/if}
     <div class="divider"></div>
-    <NumberField label="间距" unit="%" min={0} max={100} slider
-      value={Math.round(editor.brushSpacing * 100)}
-      onchange={(v) => editor.brushSpacing = v / 100} />
-    <div class="divider"></div>
-    <span class="hint">间距0=自动 · Shift点击画直线 · Ctrl+Shift点击拉曲线(拖手柄,回车确认)</span>
+    <span class="hint">Shift点击画直线 · Ctrl+Shift点击拉曲线(拖手柄,回车确认)</span>
   {:else if editor.activeTool === 'pencil'}
     <NumberField label="直径" unit="px" min={1} max={500} slider bind:value={editor.brushSize} />
     <div class="divider"></div>
     <div class="option">
-      <label for="pencil-shape">笔头</label>
+      <label for="pencil-shape">笔形</label>
       <select id="pencil-shape" class="select" bind:value={editor.pencilShape}>
         <option value="round">圆形</option>
         <option value="square">方形</option>

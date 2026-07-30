@@ -14,6 +14,13 @@
     unit?: string;
     slider?: boolean;
     width?: number;         // px width of the number box
+    // When set, typing a value beyond `max` grows the effective max (and the
+    // slider range) up to this ceiling instead of clamping. The right-click
+    // menu then also offers "恢复默认范围" to reset the range to the base `max`.
+    growMax?: number;
+    // Value restored by the right-click "恢复默认值" menu item. Defaults to the
+    // finite `min`, or 0.
+    defaultValue?: number;
     onchange?: (v: number) => void;
   }
   let {
@@ -25,16 +32,22 @@
     unit,
     slider = false,
     width = 56,
+    growMax,
+    defaultValue,
     onchange,
   }: Props = $props();
 
+  // The raised ceiling from a typed over-max value; null = use the base `max`.
+  let extraMax = $state<number | null>(null);
+  const effMax = $derived(extraMax ?? max);
+
   // For the slider we need finite bounds; fall back to a sane range.
   const sliderMin = $derived(Number.isFinite(min) ? min : 0);
-  const sliderMax = $derived(Number.isFinite(max) ? max : 100);
+  const sliderMax = $derived(Number.isFinite(effMax) ? effMax : 100);
 
   function clamp(v: number): number {
     if (v < min) v = min;
-    if (v > max) v = max;
+    if (v > effMax) v = effMax;
     // Snap to step relative to min (or 0) to avoid float drift.
     if (step > 0) {
       const base = Number.isFinite(min) ? min : 0;
@@ -52,6 +65,42 @@
     else value = c;
   }
 
+  // ---- Right-click context menu -----------------------------------------
+  // A small custom menu (dark-theme, matches the app) with "恢复默认值" and,
+  // when the range was grown via growMax, "恢复默认范围".
+  let menu = $state<{ x: number; y: number } | null>(null);
+  const resolvedDefault = $derived(defaultValue ?? (Number.isFinite(min) ? min : 0));
+
+  function openMenu(e: MouseEvent) {
+    e.preventDefault();
+    menu = { x: e.clientX, y: e.clientY };
+  }
+  function closeMenu() { menu = null; }
+  function restoreDefault() {
+    set(resolvedDefault);
+    closeMenu();
+  }
+  function restoreRange() {
+    extraMax = null;
+    if (value > max) set(max);
+    closeMenu();
+  }
+  // Dismiss the menu on any outside click / escape while it's open.
+  $effect(() => {
+    if (!menu) return;
+    const onDown = (ev: PointerEvent) => {
+      const t = ev.target as HTMLElement;
+      if (!t.closest('.nf-menu')) closeMenu();
+    };
+    const onKey = (ev: KeyboardEvent) => { if (ev.key === 'Escape') closeMenu(); };
+    document.addEventListener('pointerdown', onDown, true);
+    document.addEventListener('keydown', onKey, true);
+    return () => {
+      document.removeEventListener('pointerdown', onDown, true);
+      document.removeEventListener('keydown', onKey, true);
+    };
+  });
+
   function onWheel(e: WheelEvent) {
     e.preventDefault();
     const mult = e.shiftKey ? 10 : 1;
@@ -68,7 +117,13 @@
   function onInput(e: Event) {
     const raw = (e.target as HTMLInputElement).value;
     const n = parseFloat(raw);
-    if (!Number.isNaN(n)) set(n);
+    if (Number.isNaN(n)) return;
+    // If growMax is enabled and the typed value exceeds the current ceiling,
+    // raise the ceiling (up to growMax) so the slider can represent it.
+    if (growMax !== undefined && n > effMax) {
+      extraMax = Math.min(growMax, n);
+    }
+    set(n);
   }
 
   // Drag-scrub on the label.
@@ -112,12 +167,14 @@
       style="width:{width}px"
       type="number"
       min={Number.isFinite(min) ? min : undefined}
-      max={Number.isFinite(max) ? max : undefined}
+      max={Number.isFinite(effMax) ? effMax : undefined}
       step={step}
       value={value}
       oninput={onInput}
       onwheel={onWheel}
-      onkeydown={onKey} />
+      onkeydown={onKey}
+      oncontextmenu={openMenu}
+      title="右键菜单：恢复默认值" />
     <!-- Custom dark-theme steppers replacing the clashing native spinner. -->
     <span class="nf-steppers">
       <button type="button" class="nf-step up" tabindex="-1" aria-label="增加"
@@ -128,6 +185,15 @@
   </div>
   {#if unit}<span class="nf-unit">{unit}</span>{/if}
 </div>
+
+{#if menu}
+  <div class="nf-menu" style="left:{menu.x}px; top:{menu.y}px">
+    <button class="nf-menu-item" onclick={restoreDefault}>恢复默认值（{resolvedDefault}）</button>
+    {#if growMax !== undefined && extraMax !== null}
+      <button class="nf-menu-item" onclick={restoreRange}>恢复默认范围</button>
+    {/if}
+  </div>
+{/if}
 
 <style>
   .numfield {
@@ -191,4 +257,28 @@
     color: var(--text-secondary);
     font-size: 11px;
   }
+  .nf-menu {
+    position: fixed;
+    background: var(--bg-secondary);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    box-shadow: 0 4px 14px rgba(0,0,0,0.5);
+    padding: 4px;
+    z-index: 400;
+    min-width: 130px;
+  }
+  .nf-menu-item {
+    display: block;
+    width: 100%;
+    text-align: left;
+    background: none;
+    border: none;
+    color: var(--text-primary);
+    padding: 5px 10px;
+    font-size: 11px;
+    cursor: pointer;
+    border-radius: 3px;
+    white-space: nowrap;
+  }
+  .nf-menu-item:hover { background: var(--accent); color: var(--text-active); }
 </style>
