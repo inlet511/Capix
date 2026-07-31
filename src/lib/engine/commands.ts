@@ -1,8 +1,9 @@
 import { editor } from '../stores/editor.svelte';
 import { bridge } from '../bridge';
-import { createLayer } from './document';
+import { createLayer, createDocument } from './document';
 import { StrokeSession, hexToRgb } from './stroke';
 import { bucketFill, solidFill } from './fill';
+import { getPerfLog, clearPerfLog } from './perf';
 import { shiftPixels, moveSelectedPixels } from './transform';
 import { rasterizeText, blitText } from './text';
 import { rasterizeShape, rasterizeBezier, type ShapeKind, type LineStyle } from './shapes';
@@ -554,6 +555,7 @@ def({
     editor.doc.layers.push(layer);
     editor.doc.activeLayerId = layer.id;
     bridge.uploadLayer(layer.id, layer.pixels!);
+    editor.notifyDocChanged();
     return { id: layer.id, name: layer.name };
   },
 });
@@ -573,6 +575,7 @@ def({
     bridge.removeLayer(targetId);
     if (editor.doc.activeLayerId === targetId)
       editor.doc.activeLayerId = editor.doc.layers.at(-1)?.id ?? null;
+    editor.notifyDocChanged();
     return { deleted: targetId };
   },
 });
@@ -586,6 +589,7 @@ def({
   handler: ({ id }) => {
     if (!editor.doc.layers.some(l => l.id === id)) throw new Error(`找不到图层 ${id}`);
     editor.doc.activeLayerId = id;
+    editor.notifyDocChanged();
     return { activeLayerId: id };
   },
 });
@@ -970,6 +974,37 @@ def({
     await exportImage(path);
     return { saved: path };
   },
+});
+
+def({
+  name: 'new_document',
+  description: '新建文档，替换当前文档。背景图层填充白色。',
+  params: {
+    width:  { type: 'number', description: '文档宽度 px', required: true },
+    height: { type: 'number', description: '文档高度 px', required: true },
+  },
+  handler: ({ width, height }) => {
+    const w = Math.max(1, parseInt(String(width), 10));
+    const h = Math.max(1, parseInt(String(height), 10));
+    if (isNaN(w) || isNaN(h)) throw new Error('width/height 必须是正整数');
+    const doc = createDocument(w, h);
+    editor.replaceDocument(doc);
+    return { width: w, height: h };
+  },
+});
+
+def({
+  name: 'get_perf_log',
+  description: '读取性能计时日志（画笔 stamp/composite/upload 耗时）。',
+  params: {},
+  handler: () => ({ entries: getPerfLog() }),
+});
+
+def({
+  name: 'clear_perf_log',
+  description: '清空性能计时日志。',
+  params: {},
+  handler: () => { clearPerfLog(); return {}; },
 });
 
 // ---- Dispatch ------------------------------------------------------------

@@ -6,6 +6,7 @@ import { hexToRgb } from '../engine/stroke';
 import {
   beginPixelEdit, commit as commitPixelEdit, type PixelEditToken,
 } from '../engine/history-pixels';
+import { untrack } from 'svelte';
 import {
   cropPixels, resamplePixels, applyPixelTransform,
   transformLayerCentered, transformSelectedPixels, transformMask,
@@ -63,10 +64,10 @@ export interface BrushPreset {
 }
 
 class EditorState {
-  // doc always holds a valid Document (a 1×1 placeholder when nothing is open)
-  // so the ~9 consumers never null-check. `hasDocument` is the real "is a file
-  // open" flag; the canvas UI gates on it (需求2/4). Launch = no document.
-  doc = $state<Document>(createDocument(1, 1));
+  // doc is $state.raw so Svelte never deep-proxies layer.pixels (8MB ImageData).
+  // Structural changes (add/remove/replace layers, resize) must reassign doc
+  // or a top-level field to trigger reactive updates in consuming components.
+  doc = $state.raw<Document>(createDocument(1, 1));
   hasDocument = $state(false);
   // Filesystem path of the currently-open .capix (for plain Save; null = never
   // saved, so Save falls back to Save-As). 需求3.
@@ -612,7 +613,9 @@ class EditorState {
   // Unsaved-changes flag. Set on every committed pixel edit and structural
   // change; cleared on replaceDocument and after a successful .capix save. The
   // menu's "open" flow reads it to prompt before discarding.
-  dirty = $state(false);
+  // dirty is intentionally non-reactive — UI never binds to it directly.
+  // It's only read by the file-save path to decide whether to prompt.
+  dirty = false;
 
   // Set to true by Canvas when a text float is pending; App.svelte's global
   // Esc handler reads this and calls the registered cancelTextFloat callback.
@@ -672,9 +675,10 @@ class EditorState {
   selectionVersion = $state(0);
 
   // Bumped whenever any layer's pixels change (commits, merges, transforms,
-  // structural rebuilds). Layer-panel thumbnails read it to know when to
-  // recompute — the pixel buffers themselves live off the reactive graph.
-  pixelVersion = $state(0);
+  // pixelVersion is a plain (non-reactive) counter. LayerPanel polls it via
+  // its own interval rather than subscribing — this keeps pixel commits from
+  // triggering a Svelte reactive flush over the 8MB ImageData buffers.
+  pixelVersion = 0;
 
   get selection(): SelectionMask | null { return this._selection; }
   // Reads selectionVersion so reactive consumers (e.g. menu enabled-state)
@@ -776,6 +780,13 @@ class EditorState {
     this.history.execute(cmd, this.doc);
   }
 
+  // Reassign doc reference so Svelte ($state.raw) detects the change and
+  // re-renders components that read editor.doc. Call after any structural
+  // change: layer add/remove/reorder, canvas resize, document replace.
+  notifyDocChanged() {
+    this.doc = { ...this.doc };
+  }
+
   undo() { this.history.undo(this.doc); this.pixelVersion++; }
   redo() { this.history.redo(this.doc); this.pixelVersion++; }
 
@@ -792,11 +803,12 @@ class EditorState {
   commitPixelEdit(token: PixelEditToken | null, description: string) {
     const cmd = commitPixelEdit(this.doc, token, description);
     if (cmd) {
-      this.history.push(cmd);
-      this.dirty = true;
-      this.pixelVersion++; // refresh layer-panel thumbnails
-      // If the edited layer carries styles, its baked effects are now stale.
-      if (token) this.rebuildLayerEffects(token.layerId);
+      untrack(() => {
+        this.history.push(cmd);
+        this.dirty = true;
+        if (token) this.rebuildLayerEffects(token.layerId);
+      });
+      this.pixelVersion++;
     }
   }
 
@@ -811,6 +823,7 @@ class EditorState {
 
   setActiveLayer(id: string) {
     this.doc.activeLayerId = id;
+    this.notifyDocChanged();
   }
 
   // ---- Layer styles (投影/描边/外发光/颜色叠加) --------------------------
@@ -1002,11 +1015,10 @@ class EditorState {
     for (const layer of this.doc.layers) {
       if (layer.pixels) bridge.uploadLayer(layer.id, layer.pixels);
     }
-    // Re-bake layer effects against the (possibly resized) pixels and re-upload
-    // their textures — covers resize, transforms, and freshly-loaded documents.
     this.rebuildAllLayerEffects();
-    this.pixelVersion++; // refresh thumbnails after structural changes
+    this.pixelVersion++;
     this.resetView();
+    this.notifyDocChanged();
     this.dirty = true;
   }
 

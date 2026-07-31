@@ -149,13 +149,6 @@ export class StrokeSession {
     const dx = x - this.last.x;
     const dy = y - this.last.y;
     const dist = Math.hypot(dx, dy);
-    // Spacing: user override (fraction of diameter) wins; else derived from
-    // softness. Dabs are round, so a fast freehand stroke draws a chain of
-    // circles; if they're spaced too far apart their arcs poke out and the edge
-    // reads as scalloped/spiky. We keep spacing tight for ALL brushes so the
-    // dabs overlap into a smooth tube — hard brushes especially, since their
-    // crisp rim makes sparse gaps obvious (this was the old 0.2·d culprit).
-    // Pencil stays at 0.1 to keep its intentionally hard aliased edge continuous.
     const hardness = this.opts.hardness / 100;
     const userSpacing = this.opts.spacing && this.opts.spacing > 0 ? this.opts.spacing : 0;
     const autoFrac = this.opts.pencil ? 0.1 : (0.05 + 0.05 * hardness);
@@ -281,10 +274,17 @@ export class StrokeSession {
           else if (d >= outer) cov = 0;
           else { const t = (d - inner) / (outer - inner); cov = 1 - t * t * (3 - 2 * t); }
         } else {
-          const dist = Math.hypot(rx, ry);
-          if (dist <= inner) cov = 1;
-          else if (dist >= outer) cov = 0;
-          else { const t = (dist - inner) / (outer - inner); cov = 1 - t * t * (3 - 2 * t); }
+          // Round brush: use squared distance to avoid sqrt for inner pixels.
+          const dist2 = rx * rx + ry * ry;
+          if (dist2 <= inner * inner) {
+            cov = 1;
+          } else if (dist2 >= outer * outer) {
+            cov = 0;
+          } else {
+            const dist = Math.sqrt(dist2);
+            const t = (dist - inner) / (outer - inner);
+            cov = 1 - t * t * (3 - 2 * t);
+          }
         }
         // Pencil: hard aliased edge — snap coverage to fully on/off.
         if (pencil) cov = cov >= 0.5 ? 1 : 0;
@@ -383,11 +383,11 @@ export class StrokeSession {
   }
 
   // Composite the accumulated coverage over the snapshot into live pixels,
-  // in linear light, within the current dirty rect. In per-dab mode each dab
-  // already composited itself, so this is a no-op.
-  private composite() {
+  // in linear light. In per-dab mode each dab already composited itself.
+  // Pass a rect to limit work to a sub-region (used by to() to only process
+  // newly dirtied pixels rather than the full growing stroke rect).
+  private compositeRect(minX: number, minY: number, maxX: number, maxY: number, restoreEmpty = false) {
     if (this.perDab) return;
-    if (!this.hasDirty) return;
     const data = this.pixels.data;
     const base = this.snapshot;
     const buf = this.strokeBuf;
@@ -399,30 +399,45 @@ export class StrokeSession {
     const lcr = SRGB_TO_LINEAR[cr];
     const lcg = SRGB_TO_LINEAR[cg];
     const lcb = SRGB_TO_LINEAR[cb];
-    const d = this.dirty;
+    // Pre-compute sRGB output for the fully-opaque case (cov=255, opacity=1).
+    // For fully-opaque paint over fully-opaque background, the composite
+    // collapses to just the brush color — no per-pixel sqrt/lookup needed.
+    const fullOpaque = !erase && !mask && opacity >= 1;
+    const solidR = fullOpaque ? linearToSrgbByte(lcr) : 0;
+    const solidG = fullOpaque ? linearToSrgbByte(lcg) : 0;
+    const solidB = fullOpaque ? linearToSrgbByte(lcb) : 0;
 
-    for (let py = d.minY; py <= d.maxY; py++) {
-      for (let px = d.minX; px <= d.maxX; px++) {
+    for (let py = minY; py <= maxY; py++) {
+      for (let px = minX; px <= maxX; px++) {
         const i = py * w + px;
-        // Scale brush coverage by the selection mask so paint stays inside the
-        // selection and fades across feathered edges. No mask = full coverage.
         let cov = mask ? (buf[i] * mask[i]) / 255 : buf[i];
         cov *= opacity;
         const p = i * 4;
         if (cov === 0) {
-          data[p] = base[p];
-          data[p + 1] = base[p + 1];
-          data[p + 2] = base[p + 2];
-          data[p + 3] = base[p + 3];
+          // During incremental (per-frame) compositing, leave cov=0 pixels
+          // alone so previously composited dabs aren't overwritten.
+          // On final composite (restoreEmpty=true), restore from snapshot so
+          // the undo region is pixel-accurate.
+          if (restoreEmpty) {
+            data[p] = base[p]; data[p+1] = base[p+1];
+            data[p+2] = base[p+2]; data[p+3] = base[p+3];
+          }
           continue;
         }
         const sa = cov / 255;
         if (erase) {
-          // Erase: keep the snapshot's color, reduce its alpha by the coverage.
           data[p] = base[p];
           data[p + 1] = base[p + 1];
           data[p + 2] = base[p + 2];
           data[p + 3] = Math.round(base[p + 3] * (1 - sa));
+          continue;
+        }
+        // Fast path: fully-opaque brush over fully-opaque background
+        if (fullOpaque && cov >= 255 && base[p + 3] === 255) {
+          data[p] = solidR;
+          data[p + 1] = solidG;
+          data[p + 2] = solidB;
+          data[p + 3] = 255;
           continue;
         }
         const ba = base[p + 3] / 255;
@@ -442,6 +457,12 @@ export class StrokeSession {
         data[p + 3] = Math.round(outA * 255);
       }
     }
+  }
+
+  private composite() {
+    if (!this.hasDirty) return;
+    const d = this.dirty;
+    this.compositeRect(d.minX, d.minY, d.maxX, d.maxY, true);
   }
 }
 

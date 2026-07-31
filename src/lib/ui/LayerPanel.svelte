@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onMount } from 'svelte';
   import { editor } from '../stores/editor.svelte';
   import { createLayer, type Layer } from '../engine';
   import { bridge } from '../bridge';
@@ -6,23 +7,23 @@
   // Thumbnail size (px). Small, fits the 32px row cell at 2x for crispness.
   const THUMB = 36;
 
-  // Shared offscreen canvas for downscaling, reused across draws and layers so
-  // we don't allocate a full-document-sized canvas on every stroke (that alloc
-  // + GC was the per-stroke stutter). Resized lazily to the document.
-  let sharedOff: OffscreenCanvas | null = null;
-  function offscreen(dw: number, dh: number): OffscreenCanvas {
-    if (!sharedOff || sharedOff.width !== dw || sharedOff.height !== dh) {
-      sharedOff = new OffscreenCanvas(dw, dh);
-    }
-    return sharedOff;
-  }
+  // Thumbnail refresh: poll pixelVersion every 500ms instead of subscribing to
+  // $state — this prevents Svelte from deep-proxying 8MB ImageData on every stroke.
+  let thumbVersion = $state(0);
+  onMount(() => {
+    let last = editor.pixelVersion;
+    const id = setInterval(() => {
+      if (editor.pixelVersion !== last) {
+        last = editor.pixelVersion;
+        thumbVersion++;
+      }
+    }, 500);
+    return () => clearInterval(id);
+  });
 
   // Svelte action: paint a shrunk preview of the layer's pixels into a <canvas>.
-  // The redraw is DEFERRED to an animation frame and coalesced, so a burst of
-  // pixel edits (rapid strokes) doesn't run a full-document putImageData +
-  // downscale synchronously on each stroke-commit — that was causing a hitch at
-  // the end of every stroke. Preserves aspect ratio; transparent areas show the
-  // CSS checkerboard behind.
+  // Uses createImageBitmap with resize options to downscale directly from the
+  // ImageData without an intermediate full-resolution putImageData.
   function thumb(canvas: HTMLCanvasElement, params: { layer: Layer; v: number }) {
     let layerRef = params.layer;
     let raf = 0;
@@ -35,12 +36,9 @@
       const w = Math.max(1, Math.round(dw * scale));
       const h = Math.max(1, Math.round(dh * scale));
       canvas.width = w; canvas.height = h;
-      const off = offscreen(dw, dh);
-      const octx = off.getContext('2d')!;
-      octx.putImageData(layerRef.pixels, 0, 0);
-      ctx.clearRect(0, 0, w, h);
-      ctx.imageSmoothingEnabled = true;
-      ctx.drawImage(off, 0, 0, w, h);
+      createImageBitmap(layerRef.pixels, { resizeWidth: w, resizeHeight: h, resizeQuality: 'low' })
+        .then(bmp => { ctx.clearRect(0, 0, w, h); ctx.drawImage(bmp, 0, 0); bmp.close(); })
+        .catch(() => {});
     };
     const schedule = () => { if (!raf) raf = requestAnimationFrame(draw); };
     schedule();
@@ -54,10 +52,8 @@
     const layer = createLayer(editor.doc.width, editor.doc.height);
     editor.doc.layers.push(layer);
     editor.doc.activeLayerId = layer.id;
-    // Register the layer's GPU texture immediately. Without this the brush/bucket
-    // region-upload path (updateLayerTextureRegion) silently no-ops on a missing
-    // texture, so painting on a just-created layer wouldn't show up.
     bridge.uploadLayer(layer.id, layer.pixels!);
+    editor.notifyDocChanged();
   }
 
   function deleteLayer() {
@@ -67,11 +63,12 @@
     editor.doc.layers.splice(idx, 1);
     editor.doc.activeLayerId = editor.doc.layers.at(-1)?.id ?? null;
     bridge.removeLayer(id);
+    editor.notifyDocChanged();
   }
 
   function toggleVisible(id: string) {
     const layer = editor.doc.layers.find(l => l.id === id);
-    if (layer) layer.visible = !layer.visible;
+    if (layer) { layer.visible = !layer.visible; editor.notifyDocChanged(); }
   }
 
   // Context menu state
@@ -178,7 +175,7 @@
                 onclick={(e) => { e.stopPropagation(); toggleVisible(layer.id); }}>
           {layer.visible ? '👁' : '⊘'}
         </button>
-        <div class="thumb"><canvas class="thumb-canvas" use:thumb={{ layer, v: editor.pixelVersion }}></canvas></div>
+        <div class="thumb"><canvas class="thumb-canvas" use:thumb={{ layer, v: thumbVersion }}></canvas></div>
         {#if renamingId === layer.id}
           <input class="name-input" bind:value={renameText} use:autofocus
                  onclick={(e) => e.stopPropagation()}

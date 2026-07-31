@@ -180,52 +180,48 @@
     };
   });
 
+  // 共享的渲染函数，rAF 循环和笔触 flush 都可以调用
+  function renderFrame() {
+    const rect = containerEl.getBoundingClientRect();
+    if (rect.width !== editor.viewportW) editor.viewportW = rect.width;
+    if (rect.height !== editor.viewportH) editor.viewportH = rect.height;
+    const activeId = editor.doc.activeLayerId;
+    const layerFollows = (id: string) => !float && pendingFloats.length === 0 && id === activeId;
+    const list: { id: string; visible: boolean; opacity: number; blendMode: number; offsetX: number; offsetY: number }[] = [];
+    for (const l of editor.doc.layers) {
+      const ox = layerFollows(l.id) ? editor.moveOffsetX : 0;
+      const oy = layerFollows(l.id) ? editor.moveOffsetY : 0;
+      if (l._fxBelow) {
+        list.push({ id: editor.fxBelowId(l.id), visible: l.visible, opacity: l.opacity, blendMode: 0, offsetX: ox, offsetY: oy });
+      }
+      list.push({ id: l.id, visible: l.visible, opacity: l.opacity, blendMode: 0, offsetX: ox, offsetY: oy });
+      if (l._fxAbove) {
+        list.push({ id: editor.fxAboveId(l.id), visible: l.visible, opacity: l.opacity, blendMode: 0, offsetX: ox, offsetY: oy });
+      }
+    }
+    if (float) {
+      const idx = list.findIndex(l => l.id === activeId);
+      list.splice(idx + 1, 0, {
+        id: FLOAT_ID, visible: true, opacity: 1, blendMode: 0,
+        offsetX: editor.moveOffsetX, offsetY: editor.moveOffsetY,
+      });
+    } else if (pendingFloats.length > 0) {
+      const idx = list.findIndex(l => l.id === activeId);
+      for (let i = pendingFloats.length - 1; i >= 0; i--) {
+        const pf = pendingFloats[i];
+        list.splice(idx + 1, 0, {
+          id: pf.id, visible: true, opacity: 1, blendMode: 0,
+          offsetX: pf.origin.x, offsetY: pf.origin.y,
+        });
+      }
+    }
+    renderer.render(list, editor.zoom, editor.panX, editor.panY, rect.width, rect.height);
+    return rect;
+  }
+
   function startLoop() {
     const frame = () => {
-      const rect = containerEl.getBoundingClientRect();
-      // Publish viewport size so the store can compute fit-to-window zoom.
-      if (rect.width !== editor.viewportW) editor.viewportW = rect.width;
-      if (rect.height !== editor.viewportH) editor.viewportH = rect.height;
-      const activeId = editor.doc.activeLayerId;
-      // When a selection has been lifted, the offset rides on the floating
-      // buffer and the layer (with its hole) stays put; otherwise the whole
-      // active layer follows the drag offset.
-      const layerFollows = (id: string) => !float && pendingFloats.length === 0 && id === activeId;
-      // Build the draw list, wrapping any styled layer with its baked effect
-      // textures: fx-below behind it (drop shadow / outer glow), fx-above in
-      // front (stroke / color overlay). Effects share the layer's opacity,
-      // visibility, and move offset so they track drags and layer opacity.
-      const list: { id: string; visible: boolean; opacity: number; blendMode: number; offsetX: number; offsetY: number }[] = [];
-      for (const l of editor.doc.layers) {
-        const ox = layerFollows(l.id) ? editor.moveOffsetX : 0;
-        const oy = layerFollows(l.id) ? editor.moveOffsetY : 0;
-        if (l._fxBelow) {
-          list.push({ id: editor.fxBelowId(l.id), visible: l.visible, opacity: l.opacity, blendMode: 0, offsetX: ox, offsetY: oy });
-        }
-        list.push({ id: l.id, visible: l.visible, opacity: l.opacity, blendMode: 0, offsetX: ox, offsetY: oy });
-        if (l._fxAbove) {
-          list.push({ id: editor.fxAboveId(l.id), visible: l.visible, opacity: l.opacity, blendMode: 0, offsetX: ox, offsetY: oy });
-        }
-      }
-      if (float) {
-        // Draw the floating selection directly above the active layer.
-        const idx = list.findIndex(l => l.id === activeId);
-        list.splice(idx + 1, 0, {
-          id: FLOAT_ID, visible: true, opacity: 1, blendMode: 0,
-          offsetX: editor.moveOffsetX, offsetY: editor.moveOffsetY,
-        });
-      } else if (pendingFloats.length > 0) {
-        // Draw each pending text float above the active layer.
-        const idx = list.findIndex(l => l.id === activeId);
-        for (let i = pendingFloats.length - 1; i >= 0; i--) {
-          const pf = pendingFloats[i];
-          list.splice(idx + 1, 0, {
-            id: pf.id, visible: true, opacity: 1, blendMode: 0,
-            offsetX: pf.origin.x, offsetY: pf.origin.y,
-          });
-        }
-      }
-      renderer.render(list, editor.zoom, editor.panX, editor.panY, rect.width, rect.height);
+      const rect = renderFrame();
       antsPhase = (antsPhase + 1) % 16;
       drawOverlay(rect.width, rect.height);
       animId = requestAnimationFrame(frame);
@@ -798,7 +794,6 @@
     }
   }
 
-  // Push the stroke's dirty region to the GPU, then reset it.
   function flushStroke(layerId: string) {
     if (!stroke || !stroke.hasDirty) return;
     const layer = editor.activeLayer;
@@ -808,7 +803,7 @@
       layerId, layer.pixels,
       d.minX, d.minY, d.maxX - d.minX + 1, d.maxY - d.minY + 1
     );
-    stroke.clearDirty();
+    renderFrame();
   }
 
   // Current brush/pencil/eraser options as a StrokeOptions object. Shared by the
@@ -1161,9 +1156,9 @@
   }
 
   function handlePointerMove(e: PointerEvent) {
-    const rect = containerEl.getBoundingClientRect();
-    const sx = e.clientX - rect.left;
-    const sy = e.clientY - rect.top;
+    const containerRect = containerEl.getBoundingClientRect();
+    const sx = e.clientX - containerRect.left;
+    const sy = e.clientY - containerRect.top;
 
     // Track the cursor for the brush shape preview (all tools; overlay only
     // draws the ring for paint tools).
@@ -1247,8 +1242,14 @@
     if (stroke && (editor.activeTool === 'brush' || editor.activeTool === 'eraser' || editor.activeTool === 'pencil')) {
       const layer = editor.activeLayer;
       if (!layer) return;
-      const p = screenToDoc(sx, sy);
-      stroke.to(p.x, p.y);
+      // Use coalesced events to recover intermediate positions that were batched
+      // between two pointermove callbacks — prevents jagged straight-line segments
+      // when the user moves the pointer faster than the event rate.
+      const events = e.getCoalescedEvents?.() ?? [e];
+      for (const ce of events) {
+        const cp = screenToDoc(ce.clientX - containerRect.left, ce.clientY - containerRect.top);
+        stroke.to(cp.x, cp.y);
+      }
       flushStroke(layer.id);
     }
   }
@@ -1365,13 +1366,19 @@
 
     if (stroke) {
       const layer = editor.activeLayer;
-      if (layer?.pixels) renderer.updateLayerTexture(layer.id, layer.pixels);
+      if (layer?.pixels && stroke.hasDirty) {
+        const d = stroke.dirty;
+        renderer.updateLayerTextureRegion(
+          layer.id, layer.pixels,
+          d.minX, d.minY, d.maxX - d.minX + 1, d.maxY - d.minY + 1,
+        );
+        if (editToken) editToken.dirtyHint = { ...stroke.dirty };
+      }
       stroke = null;
-      // Record the completed stroke as one undoable edit, and remember the end
-      // point so a later Shift-click draws a straight line from here (PS behavior).
       const p = screenToDoc(sx, sy);
       lastPaint = { x: p.x, y: p.y };
-      editor.commitPixelEdit(editToken, editor.activeTool === 'eraser' ? '橡皮擦' : '画笔');
+      const label = editor.activeTool === 'eraser' ? '橡皮擦' : editor.activeTool === 'pencil' ? '铅笔' : '画笔';
+      editor.commitPixelEdit(editToken, label);
       editToken = null;
     }
     canvasEl.releasePointerCapture(e.pointerId);

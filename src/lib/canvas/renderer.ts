@@ -115,8 +115,8 @@ export class Renderer {
   }
 
   // Upload only a sub-rectangle of pixel data into an existing layer texture.
-  // Used for brush strokes so each frame only transfers the touched region
-  // instead of the whole layer (critical for perf on large documents).
+  // Uses UNPACK_ROW_LENGTH/SKIP so texSubImage2D reads directly from the source
+  // ImageData without any intermediate buffer allocation or copy.
   updateLayerTextureRegion(
     layerId: string, pixels: ImageData,
     x: number, y: number, width: number, height: number
@@ -124,19 +124,15 @@ export class Renderer {
     const gl = this.gl;
     const tex = this.layerTextures.get(layerId);
     if (!tex || width <= 0 || height <= 0) return;
-    // Extract the sub-rect into a tightly packed buffer since texSubImage2D
-    // with a source ImageData always uses the ImageData's own dimensions.
-    const region = new Uint8ClampedArray(width * height * 4);
-    const src = pixels.data;
-    const srcW = pixels.width;
-    for (let row = 0; row < height; row++) {
-      const srcOffset = ((y + row) * srcW + x) * 4;
-      const dstOffset = row * width * 4;
-      region.set(src.subarray(srcOffset, srcOffset + width * 4), dstOffset);
-    }
     gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.pixelStorei(gl.UNPACK_ROW_LENGTH,    pixels.width);
+    gl.pixelStorei(gl.UNPACK_SKIP_PIXELS,   x);
+    gl.pixelStorei(gl.UNPACK_SKIP_ROWS,     y);
     gl.texSubImage2D(gl.TEXTURE_2D, 0, x, y, width, height,
-      gl.RGBA, gl.UNSIGNED_BYTE, region);
+      gl.RGBA, gl.UNSIGNED_BYTE, pixels.data);
+    gl.pixelStorei(gl.UNPACK_ROW_LENGTH,  0);
+    gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, 0);
+    gl.pixelStorei(gl.UNPACK_SKIP_ROWS,   0);
   }
 
   removeLayerTexture(layerId: string) {

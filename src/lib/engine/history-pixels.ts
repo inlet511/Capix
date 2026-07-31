@@ -25,6 +25,9 @@ export interface PixelEditToken {
   before: Uint8ClampedArray; // full-buffer snapshot taken at begin
   width: number;
   height: number;
+  // Pre-computed dirty rect from StrokeSession. When set, commit() skips the
+  // O(width*height) diffRect scan entirely.
+  dirtyHint?: { minX: number; minY: number; maxX: number; maxY: number } | null;
 }
 
 // Snapshot a layer before an edit. Returns null if the layer has no buffer.
@@ -100,7 +103,10 @@ export function commit(
   if (!layer?.pixels) return null;
 
   const { before, width, height } = token;
-  const rect = diffRect(before, layer.pixels.data, width, height);
+  const hint = token.dirtyHint;
+  const rect = hint && hint.maxX >= hint.minX
+    ? { minX: hint.minX, minY: hint.minY, maxX: hint.maxX, maxY: hint.maxY }
+    : diffRect(before, layer.pixels.data, width, height);
   if (!rect) return null; // nothing changed
 
   const x = rect.minX, y = rect.minY;
