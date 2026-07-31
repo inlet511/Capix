@@ -97,7 +97,7 @@
     justify-content: space-between;
     height: 26px;
     padding: 0 6px 0 10px;
-    background: var(--bg-secondary);
+    background: var(--bg-tertiary);
     border-bottom: 1px solid var(--border);
     flex: 0 0 auto;
     cursor: move;

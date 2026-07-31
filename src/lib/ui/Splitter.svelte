@@ -56,9 +56,19 @@
   .splitter {
     flex: 0 0 auto;
     background: transparent;
+    position: relative;
     z-index: 6;
   }
+  /* Visible 1px separator line centered in the drag area */
+  .splitter::after {
+    content: '';
+    position: absolute;
+    background: var(--border);
+  }
   .splitter.row { width: 6px; margin: 0 -3px; cursor: ew-resize; }
+  .splitter.row::after { top: 0; bottom: 0; left: 50%; width: 1px; transform: translateX(-50%); }
   .splitter.col { height: 6px; margin: -3px 0; cursor: ns-resize; }
+  .splitter.col::after { left: 0; right: 0; top: 50%; height: 1px; transform: translateY(-50%); }
   .splitter:hover { background: var(--accent); }
+  .splitter:hover::after { background: var(--accent); }
 </style>

@@ -91,6 +91,10 @@ export class StrokeSession {
   private snapshot: Uint8ClampedArray;
   private last: { x: number; y: number } | null = null;
   dirty: DirtyRect = { minX: 0, minY: 0, maxX: -1, maxY: -1 };
+  // frameDirty: only the region touched by the current to() call.
+  // composite() processes this (cov=0 pixels skipped, not restored from snapshot).
+  // flushStroke uploads the full dirty so the GPU has the complete picture.
+  private frameDirty: DirtyRect = { minX: 0, minY: 0, maxX: -1, maxY: -1 };
 
   // Jitter PRNG and whether per-dab color/opacity variation is active. Color
   // and opacity jitter can't be expressed in the shared max-coverage buffer
@@ -123,6 +127,7 @@ export class StrokeSession {
 
   clearDirty() {
     this.dirty = { minX: 0, minY: 0, maxX: -1, maxY: -1 };
+    this.frameDirty = { minX: 0, minY: 0, maxX: -1, maxY: -1 };
   }
 
   private growDirty(minX: number, minY: number, maxX: number, maxY: number) {
@@ -133,6 +138,14 @@ export class StrokeSession {
       this.dirty.minY = Math.min(this.dirty.minY, minY);
       this.dirty.maxX = Math.max(this.dirty.maxX, maxX);
       this.dirty.maxY = Math.max(this.dirty.maxY, maxY);
+    }
+    if (this.frameDirty.maxX < this.frameDirty.minX) {
+      this.frameDirty = { minX, minY, maxX, maxY };
+    } else {
+      this.frameDirty.minX = Math.min(this.frameDirty.minX, minX);
+      this.frameDirty.minY = Math.min(this.frameDirty.minY, minY);
+      this.frameDirty.maxX = Math.max(this.frameDirty.maxX, maxX);
+      this.frameDirty.maxY = Math.max(this.frameDirty.maxY, maxY);
     }
   }
 
@@ -155,6 +168,7 @@ export class StrokeSession {
     const spacingFrac = userSpacing || autoFrac;
     const spacing = Math.max(0.5, this.opts.size * spacingFrac);
     const steps = Math.max(1, Math.ceil(dist / spacing));
+    this.frameDirty = { minX: 0, minY: 0, maxX: -1, maxY: -1 };
     for (let i = 1; i <= steps; i++) {
       const t = i / steps;
       this.stampDab(this.last.x + dx * t, this.last.y + dy * t);
@@ -211,20 +225,16 @@ export class StrokeSession {
       cosT = Math.cos(theta); sinT = Math.sin(theta);
     }
 
-    // `inner` is the solid core radius; `outer` is where coverage reaches 0. The
-    // smoothstep between them is the anti-aliased rim. At hardness=100 the naive
-    // inner=r would make inner===outer, collapsing the rim to a hard 1→0 step —
-    // that's the stair-stepped/aliased edge. Force at least a ~1px falloff band
-    // (and pull the core in to match) so even a full-hardness dab keeps a smooth
-    // 1px AA rim, like Photoshop. Softer brushes widen the band as before.
-    const AA = 1;
-    const soft = r * (1 - this.opts.hardness / 100); // desired falloff width
+    // `inner` is the solid core radius; `outer` is where coverage reaches 0.
+    // AA band: 1.5px minimum so even hard brushes have a smooth subpixel rim.
+    // Wider band reduces scalloping at dab seams under max-accumulation.
+    // outer = r (not r+AA) keeps rendered size matching the nominal diameter.
+    const AA = 1.5;
+    const soft = r * (1 - this.opts.hardness / 100);
     const band = Math.max(AA, soft);
-    const outer = r + AA;                 // rim ends 1px beyond the nominal radius
+    const outer = r;
     const inner = Math.max(0, outer - band);
-    // Rotation can push corners of a square/stamp out to r·√2, so widen the
-    // scan box when a rotation is active.
-    const reach = (cosT !== 1 || sinT !== 0) ? r * 1.42 + AA : r + AA;
+    const reach = (cosT !== 1 || sinT !== 0) ? r * 1.42 + 1 : r + 1;
     const rCeil = Math.ceil(reach + 1);
     const ix = Math.round(x);
     const iy = Math.round(y);
@@ -410,14 +420,20 @@ export class StrokeSession {
     for (let py = minY; py <= maxY; py++) {
       for (let px = minX; px <= maxX; px++) {
         const i = py * w + px;
+        // Fast skip for pixels never touched by any dab — the majority of
+        // the dirty rect on long strokes. Avoids mask multiply and opacity scale.
+        if (buf[i] === 0) {
+          if (restoreEmpty) {
+            const p = i * 4;
+            data[p] = base[p]; data[p+1] = base[p+1];
+            data[p+2] = base[p+2]; data[p+3] = base[p+3];
+          }
+          continue;
+        }
         let cov = mask ? (buf[i] * mask[i]) / 255 : buf[i];
         cov *= opacity;
         const p = i * 4;
         if (cov === 0) {
-          // During incremental (per-frame) compositing, leave cov=0 pixels
-          // alone so previously composited dabs aren't overwritten.
-          // On final composite (restoreEmpty=true), restore from snapshot so
-          // the undo region is pixel-accurate.
           if (restoreEmpty) {
             data[p] = base[p]; data[p+1] = base[p+1];
             data[p+2] = base[p+2]; data[p+3] = base[p+3];
@@ -459,9 +475,17 @@ export class StrokeSession {
     }
   }
 
-  private composite() {
+  // Final composite on pointer-up: process full dirty rect, restoring cov=0
+  // pixels from snapshot so the committed pixels are pixel-accurate for undo.
+  compositeForCommit() {
     if (!this.hasDirty) return;
     const d = this.dirty;
+    this.compositeRect(d.minX, d.minY, d.maxX, d.maxY, true);
+  }
+
+  private composite() {
+    const d = this.frameDirty;
+    if (d.maxX < d.minX) return;
     this.compositeRect(d.minX, d.minY, d.maxX, d.maxY, true);
   }
 }

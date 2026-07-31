@@ -3,6 +3,16 @@
   import NumberField from './NumberField.svelte';
   import BrushHeadPicker from './BrushHeadPicker.svelte';
   import BrushDynamicsPanel from './BrushDynamicsPanel.svelte';
+
+  // Smoothing UI: 0-100 maps to internal 0.6-0.98 (effective range).
+  // Values below 0.6 have no perceptible effect so we skip them.
+  const S_MIN = 0.60, S_MAX = 0.98;
+  let smoothingPct = $derived(
+    editor.brushSmoothing <= 0 ? 0 : Math.round((editor.brushSmoothing - S_MIN) / (S_MAX - S_MIN) * 100)
+  );
+  function setSmoothing(v: number) {
+    editor.brushSmoothing = v <= 0 ? 0 : S_MIN + (v / 100) * (S_MAX - S_MIN);
+  }
 </script>
 
 <div class="options-bar">
@@ -10,6 +20,10 @@
     <NumberField label="直径" unit="px" min={1} max={500} slider bind:value={editor.brushSize} />
     <div class="divider"></div>
     <NumberField label="硬度" unit="%" min={0} max={100} slider bind:value={editor.brushHardness} />
+    <div class="divider"></div>
+    <NumberField label="平滑" unit="%" min={0} max={100} slider
+      value={smoothingPct}
+      onchange={setSmoothing} />
     <div class="divider"></div>
     <BrushHeadPicker />
     {#if editor.activeTool === 'brush'}

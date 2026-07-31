@@ -244,6 +244,8 @@
       <input class="rgb-input" type="number" min="0" max="255" value={rgb.r} onchange={(e) => setR(+(e.currentTarget as HTMLInputElement).value)} />
       <input class="rgb-input" type="number" min="0" max="255" value={rgb.g} onchange={(e) => setG(+(e.currentTarget as HTMLInputElement).value)} />
       <input class="rgb-input" type="number" min="0" max="255" value={rgb.b} onchange={(e) => setB(+(e.currentTarget as HTMLInputElement).value)} />
+      <input class="rgb-input" type="number" min="0" max="255" value={alphaByte}
+             onchange={(e) => { editor.foregroundAlpha = Math.max(0, Math.min(255, +(e.currentTarget as HTMLInputElement).value)) / 255; }} />
       <button class="copy" class:done={copied === rgbStr} title="复制 RGBA" onclick={() => copy(rgbStr)}>{copied === rgbStr ? '✓' : '⧉'}</button>
     {/if}
   </div>

@@ -16,6 +16,10 @@
   // captured on pointer-down and committed to history on pointer-up.
   let editToken: PixelEditToken | null = null;
 
+  // Stroke smoothing state: the "drawn position" that lags behind the mouse.
+  // On each pointermove the drawn position moves toward the mouse by (1-s).
+  let smoothPos: { x: number; y: number } | null = null;
+
   let containerEl: HTMLDivElement;
   let canvasEl: HTMLCanvasElement;
   let overlayEl: HTMLCanvasElement;   // 2D overlay for selection marching ants + preview
@@ -1147,9 +1151,9 @@
 
       // --- Normal freehand stroke ----------------------------------------
       canvasEl.setPointerCapture(e.pointerId);
-      // Snapshot before the stroke starts; committed on pointer-up.
       editToken = editor.beginPixelEdit(layer);
       stroke = new StrokeSession(layer.pixels, editor.doc.width, editor.doc.height, currentStrokeOptions());
+      smoothPos = { x: p.x, y: p.y };
       stroke.begin(p.x, p.y);
       flushStroke(layer.id);
     }
@@ -1242,13 +1246,21 @@
     if (stroke && (editor.activeTool === 'brush' || editor.activeTool === 'eraser' || editor.activeTool === 'pencil')) {
       const layer = editor.activeLayer;
       if (!layer) return;
-      // Use coalesced events to recover intermediate positions that were batched
-      // between two pointermove callbacks — prevents jagged straight-line segments
-      // when the user moves the pointer faster than the event rate.
       const events = e.getCoalescedEvents?.() ?? [e];
+      const s = editor.brushSmoothing;
       for (const ce of events) {
-        const cp = screenToDoc(ce.clientX - containerRect.left, ce.clientY - containerRect.top);
-        stroke.to(cp.x, cp.y);
+        const mp = screenToDoc(ce.clientX - containerRect.left, ce.clientY - containerRect.top);
+        let tp: { x: number; y: number };
+        if (s > 0 && smoothPos) {
+          // SAI-style EMA: drawn position moves toward mouse at rate (1-s).
+          // Higher smoothing = more lag = smoother curve.
+          const t = 1 - s;
+          smoothPos = { x: smoothPos.x + (mp.x - smoothPos.x) * t, y: smoothPos.y + (mp.y - smoothPos.y) * t };
+          tp = smoothPos;
+        } else {
+          tp = mp;
+        }
+        stroke.to(tp.x, tp.y);
       }
       flushStroke(layer.id);
     }
@@ -1367,6 +1379,8 @@
     if (stroke) {
       const layer = editor.activeLayer;
       if (layer?.pixels && stroke.hasDirty) {
+        // Final composite over full dirty rect, restoring cov=0 from snapshot.
+        stroke.compositeForCommit();
         const d = stroke.dirty;
         renderer.updateLayerTextureRegion(
           layer.id, layer.pixels,
@@ -1375,6 +1389,7 @@
         if (editToken) editToken.dirtyHint = { ...stroke.dirty };
       }
       stroke = null;
+      smoothPos = null;
       const p = screenToDoc(sx, sy);
       lastPaint = { x: p.x, y: p.y };
       const label = editor.activeTool === 'eraser' ? '橡皮擦' : editor.activeTool === 'pencil' ? '铅笔' : '画笔';

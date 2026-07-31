@@ -89,6 +89,9 @@ class EditorState {
   backgroundAlpha = $state(1);
   brushSize = $state(10);
   brushHardness = $state(100);
+  // Stroke smoothing 0..1 (0=off, 1=max). SAI-style EMA: each new point is
+  // interpolated toward the mouse position at rate (1-smoothing).
+  brushSmoothing = $state(0);
 
   // Marquee tool options.
   marqueeShape = $state<'rect' | 'ellipse'>('rect');

@@ -77,7 +77,7 @@
     display: flex;
     align-items: stretch;
     height: 26px;
-    background: var(--bg-secondary);
+    background: var(--bg-tertiary);
     border-bottom: 1px solid var(--border);
     flex: 0 0 auto;
     user-select: none;
