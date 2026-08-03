@@ -23,7 +23,11 @@ Toolbar.svelte 的工具列表和 commands.ts 里 set_tool 的 enum 只是"声�
 - **eraser(橡皮擦)**：StrokeSession 加 `erase` 选项，composite 时保留 snapshot 颜色、把 alpha 乘 (1-cov)，复用画笔全部抗锯齿/间距/脏矩形机制。Canvas 里 eraser 与 brush 共用分支，传 `erase: activeTool==='eraser'`。命令 `brush_stroke` 加 `erase` 参数。
 - **eyedropper(吸管)**：读激活图层 (x,y) 像素 → 设前景色。命令 `pick_color {x,y}`，Canvas 分支同逻辑内联。
 - **zoom(缩放)**：Canvas `zoomAtScreenPoint(sx,sy,factor)`，点击放大 1.5×、Alt 点击缩小，调 pan 补偿让点击点屏幕位置不变。无命令（纯视图）。
-- **lasso(套索)**：`selection.ts` 的 `rasterizePolygon(w,h,flatPts)` 偶奇规则扫描线填充多边形。Canvas 拖拽收集 flat [x,y,...] 路径、overlay 画预览折线、松手光栅化成选区。命令 `select_lasso {points:[{x,y}]}`。
+- **lasso(套索)**：`selection.ts` 的 `rasterizePolygon(w,h,flatPts)` 偶奇规则扫描线填充多边形。命令 `select_lasso {points:[{x,y}]}`。两种模式，OptionsBar 下拉 `editor.lassoMode='free'|'polygon'`（仿 marqueeShape/bucketMode 的选项栏切换约定，不是独立工具栏工具）：
+  - **free（自由套索，默认）**：Canvas 拖拽收集 flat 路径、overlay 画预览折线、松手光栅化。
+  - **polygon（几何套索，2026-08，UI 名"几何套索"）**：点击式落顶点（仿曲线/贝塞尔工具的 pending 流程）。`polyLasso` $state 顶点数组；点击加点，双击 / 回车 / 点击起点(屏幕空间 `POLY_CLOSE_PX=10` 阈值)闭合，Esc 取消，切走工具/换 free 模式自动闭合（`$effect`）。overlay 画已落边 + 到光标的橡皮筋线 + 顶点标记（首点大环=闭合目标）。**光标提示**：`polyNearStart` $state（pointermove 里算光标是否在起点 10px 内）驱动 canvas `class:poly-close`（`cursor:pointer`）+ overlay 首点环变蓝放大。store 加 `hasPolyLassoPending`/`confirmPolyLassoFn`/`cancelPolyLassoFn` 钩子，App.svelte Enter/Esc 驱动（同 hasBezierPending 模式）。
+
+**选区运算模式（新建/加选/减选/交集，2026-08）**：所有选择工具（marquee/lasso/wand）共享 `editor.selectionMode:'new'|'add'|'subtract'`（OptionsBar 顶部分段控件 `.seg`，仿 marqueeShape 约定）。核心：`selection.ts` 的 `combineMasks(base,incoming,op)`（union=max、subtract=`av*(1-bv/255)`、intersect=min，逐像素 0-255 覆盖度平滑合并）+ store `applySelection(mask,op=selectionMode)`（= `setSelection(combineMasks(...))`）。**所有选区工具统一走 applySelection**（Canvas 里 marquee/freehand lasso/polygon/wand 全改）。**修饰键覆盖**（PS 风格）：Canvas `selectionOpFor(e)` — Shift=add、Alt=subtract、Shift+Alt=intersect，否则用 `selectionMode`；gesture 起点锁定 `gestureSelOp`（拖拽中改键不影响）。'new' 模式空拖(click)才清选区，add/subtract 空拖不动现有选区。命令侧 `select_rect/ellipse/lasso/wand` 都加 `mode` 参数（`SELECT_MODE_PARAM`+`selOp()`，改走 applySelection），UI/AI 一致。四种运算全 HTTP 验证通过。
 - **wand(魔棒)**：`selection.ts` 的 `magicWandSelect(pixels,w,h,x,y,tol,contiguous)`，复用油漆桶的平方 RGBA 距离 + 扫描线洪水，但写覆盖度到 mask。contiguous=false 时扫全图选相近色。命令 `select_wand {x,y,tolerance,contiguous}`，选项栏加 `wandTolerance` 容差滑块。
 
 **移动工具(move)的实现**：分两种情形，都靠 renderer 顶点着色器的 `u_layerOffset` uniform 做拖拽期 GPU 偏移（editor store 的 `moveOffsetX/Y`），只平移四边形不拷贝缓冲，拖起来丝滑。
@@ -40,6 +44,10 @@ Toolbar.svelte 的工具列表和 commands.ts 里 set_tool 的 enum 只是"声�
 ## 2026-07 大批扩展（问题.md 10 项需求，全部完成）
 
 **结构性变更公共尾巴**：`editor.rebuildAfterStructuralChange(oldLayerIds)` = `bridge.resize` → 移除不再存在的旧纹理 → 重传所有图层 → `resetView` + 置脏。`cropDocument`/画布大小/图像大小/整体旋转/`replaceDocument` 全走它。改文档尺寸类操作一律不进撤销栈（同 crop）。
+
+**`editor.doc` 是 `$state.raw`——增删图层后必须调 `notifyDocChanged()`**：`doc = $state.raw(...)`，原地改 `doc.layers`（push/splice）不会触发 Svelte 响应，图层面板不刷新（表现：合并/新增后面板仍显旧列表，点一下才更新）。`notifyDocChanged()` = `this.doc = {...this.doc}` 重新赋值才驱动。任何 `.layers.push/splice` 或结构性改动收尾都要调它。**踩过**：`mergeDown`/`mergeAll`/`openImageAsLayer` 曾漏调（2026-08 修）；`add_layer`/`delete_layer`/`duplicateLayer` 命令本来就有。
+
+**OS 文件拖放打开**（2026-08）：App.svelte onMount 里 `getCurrentWebview().onDragDropEvent()`（Tauri v2 内置，无需插件/配置）。payload `type` 分 enter/over（显示 `dropActive` 提示遮罩）/drop（取 `paths[0]` 按扩展名路由：`.capix`→`openCapix`，图片→`openImageAsDocument`，都过 `guardUnsaved`）/leave。over/leave 变体无 `paths` 字段，要按 `p.type` 窄化。
 
 **共享数值控件**：`src/lib/ui/NumberField.svelte`（滚轮调节 Shift×10、标签拖动刮擦、方向键、可选滑块、min/max/step 钳制）。OptionsBar 全部数值输入 + 各对话框都用它。
 

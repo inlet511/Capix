@@ -37,6 +37,38 @@ export function selectAll(width: number, height: number): SelectionMask {
   return mask;
 }
 
+// How a newly-drawn selection combines with the existing one.
+//   'new'      — replace (default)
+//   'add'      — union: max coverage of the two
+//   'subtract' — remove the new region from the existing one
+//   'intersect'— keep only the overlap: min coverage
+export type SelectionOp = 'new' | 'add' | 'subtract' | 'intersect';
+
+// Combine an incoming selection mask with the current one per `op`, returning a
+// new mask. `base` is null when nothing is currently selected. Coverage is
+// treated as 0..255 so partial/feathered edges combine smoothly (union = max,
+// subtract scales the base down by how much the incoming mask covers, etc.).
+export function combineMasks(
+  base: SelectionMask | null, incoming: SelectionMask, op: SelectionOp,
+): SelectionMask {
+  if (op === 'new' || !base) {
+    // Subtract/intersect from an empty base yields nothing selected.
+    if (op === 'subtract' || op === 'intersect') return createMask(incoming.width, incoming.height);
+    return incoming;
+  }
+  const out = createMask(incoming.width, incoming.height);
+  const a = base.data, b = incoming.data, d = out.data;
+  for (let i = 0; i < d.length; i++) {
+    const av = a[i], bv = b[i];
+    switch (op) {
+      case 'add':       d[i] = av > bv ? av : bv; break;
+      case 'subtract':  d[i] = Math.round(av * (1 - bv / 255)); break;
+      case 'intersect': d[i] = av < bv ? av : bv; break;
+    }
+  }
+  return out;
+}
+
 // Invert coverage in place-ish (returns a new mask): selected <-> unselected,
 // preserving partial/feathered values (255 - v).
 export function invert(mask: SelectionMask): SelectionMask {

@@ -1,7 +1,8 @@
 import { invoke } from '@tauri-apps/api/core';
 import { open, save } from '@tauri-apps/plugin-dialog';
 import { editor } from './stores/editor.svelte';
-import { createLayerFromPixels, createDocumentFromLayer } from './engine';
+import { createLayerFromPixels, createDocumentFromLayer, blendModeToInt } from './engine';
+import { compositeBlendInto } from './engine/blending';
 import { bridge } from './bridge';
 
 // Decode the binary IPC response from `load_image`.
@@ -39,6 +40,7 @@ export async function openImageAsLayer(path: string): Promise<string> {
   editor.doc.activeLayerId = layer.id;
   bridge.uploadLayer(layer.id, layer.pixels!);
   editor.dirty = true;
+  editor.notifyDocChanged();
   return layer.id;
 }
 
@@ -138,8 +140,10 @@ export function compositeAllLayers(): Uint8ClampedArray {
   for (const layer of editor.doc.layers) {
     if (!layer.visible || !layer.pixels) continue;
     const op = layer.opacity;
+    const mode = blendModeToInt(layer.blendMode);
+    // Layer styles always composite normal; only the layer body uses its mode.
     if (layer._fxBelow) compositeInto(out, layer._fxBelow.data, op);
-    compositeInto(out, layer.pixels.data, op);
+    compositeBlendInto(out, layer.pixels.data, op, mode);
     if (layer._fxAbove) compositeInto(out, layer._fxAbove.data, op);
   }
   return out;

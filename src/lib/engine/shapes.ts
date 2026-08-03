@@ -240,8 +240,7 @@ export function rasterizeBezier(
   minY = Math.max(0, Math.floor(minY - pad)); maxY = Math.min(height - 1, Math.ceil(maxY + pad));
   if (maxX < minX || maxY < minY) return null;
 
-  // Distance to the whole polyline (min over segments), with dash parameter.
-  const out: number[] = [0, 0, 0, 0];
+  // Cumulative + per-segment length for dash gating.
   const segLen: number[] = [];
   let cum = 0;
   for (let s = 0; s + 1 < poly.length; s++) {
@@ -249,21 +248,51 @@ export function rasterizeBezier(
     cum += Math.hypot(poly[s + 1][0] - poly[s][0], poly[s + 1][1] - poly[s][1]);
   }
 
-  for (let py = minY; py <= maxY; py++) {
-    for (let px = minX; px <= maxX; px++) {
-      const fx = px + 0.5, fy = py + 0.5;
-      let best = Infinity, bestT = 0;
-      for (let s = 0; s + 1 < poly.length; s++) {
-        const ax = poly[s][0], ay = poly[s][1], bx = poly[s + 1][0], by = poly[s + 1][1];
-        const pax = fx - ax, pay = fy - ay, bax = bx - ax, bay = by - ay;
-        const denom = bax * bax + bay * bay || 1;
+  // Instead of testing every pixel against every segment (O(bboxArea × segs)),
+  // scatter each segment into scratch buffers over only its own local box, and
+  // keep the nearest-segment distance/dash-t per pixel. One composite pass then
+  // reads the buffers — so overlapping segments still composite once per pixel
+  // (joins don't darken), matching the old min-over-segments behaviour.
+  const bufW = maxX - minX + 1, bufH = maxY - minY + 1;
+  const bestDist = new Float32Array(bufW * bufH).fill(Infinity);
+  const bestT = new Float32Array(bufW * bufH);
+
+  for (let s = 0; s + 1 < poly.length; s++) {
+    const ax = poly[s][0], ay = poly[s][1], bx = poly[s + 1][0], by = poly[s + 1][1];
+    const bax = bx - ax, bay = by - ay;
+    const denom = bax * bax + bay * bay || 1;
+    const len = Math.hypot(bax, bay);
+    const base = segLen[s];
+    // This segment can only affect pixels within hw+AA of its own bbox.
+    const sMinX = Math.max(minX, Math.floor(Math.min(ax, bx) - pad));
+    const sMaxX = Math.min(maxX, Math.ceil(Math.max(ax, bx) + pad));
+    const sMinY = Math.max(minY, Math.floor(Math.min(ay, by) - pad));
+    const sMaxY = Math.min(maxY, Math.ceil(Math.max(ay, by) + pad));
+    for (let py = sMinY; py <= sMaxY; py++) {
+      const fy = py + 0.5;
+      const rowOff = (py - minY) * bufW;
+      for (let px = sMinX; px <= sMaxX; px++) {
+        const fx = px + 0.5;
+        const pax = fx - ax, pay = fy - ay;
         const h = Math.max(0, Math.min(1, (pax * bax + pay * bay) / denom));
         const dd = Math.hypot(pax - bax * h, pay - bay * h);
-        if (dd < best) { best = dd; bestT = segLen[s] + h * Math.hypot(bax, bay); }
+        const bi = rowOff + (px - minX);
+        if (dd < bestDist[bi]) { bestDist[bi] = dd; bestT[bi] = base + h * len; }
       }
-      let cov = Math.max(0, Math.min(1, 0.5 - (best - hw)));
+    }
+  }
+
+  // Single composite pass over the touched pixels.
+  const out: number[] = [0, 0, 0, 0];
+  for (let py = minY; py <= maxY; py++) {
+    const rowOff = (py - minY) * bufW;
+    for (let px = minX; px <= maxX; px++) {
+      const bi = rowOff + (px - minX);
+      const best = bestDist[bi];
+      if (best === Infinity) continue;
+      const cov = Math.max(0, Math.min(1, 0.5 - (best - hw)));
       if (cov <= 0) continue;
-      if (!dashOn(style.lineStyle, bestT, style.strokeWidth)) continue;
+      if (!dashOn(style.lineStyle, bestT[bi], style.strokeWidth)) continue;
       const i = py * width + px;
       const m = mask ? mask[i] / 255 : 1;
       if (m <= 0) continue;

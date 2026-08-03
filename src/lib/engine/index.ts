@@ -18,3 +18,4 @@ export { rasterizeText, blitText } from './text';
 export type { TextOptions, RasterizedText } from './text';
 export { rasterizeShape, rasterizeBezier } from './shapes';
 export type { ShapeKind, LineStyle, ShapeStyle, ShapeSpec, BezierSpec } from './shapes';
+export { BLEND_MODES, blendModeToInt, compositeBlendInto } from './blending';

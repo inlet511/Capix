@@ -25,8 +25,9 @@
   import PreferencesDialog from './lib/ui/PreferencesDialog.svelte';
   import { PANEL_TITLES } from './lib/engine/layout';
   import { computeDropTarget } from './lib/engine/dock-hit';
-  import { openImageDialog } from './lib/file-service';
-  import { openCapixDialog } from './lib/capix-service';
+  import { openImageDialog, openImageAsDocument, guardUnsaved } from './lib/file-service';
+  import { openCapixDialog, openCapix } from './lib/capix-service';
+  import { getCurrentWebview } from '@tauri-apps/api/webview';
   import welcomeBg from './assets/welcome-bg.png';
 
   // ---- Panel dock drag-and-drop ----------------------------------------
@@ -138,9 +139,43 @@
   }
   editor.reloadBrushHeadsFn = loadBrushHeads;
 
+  // ---- OS file drag-and-drop -------------------------------------------
+  // Dropping a file from the OS onto the window opens it (like the "打开" menu):
+  // .capix restores the layered document; a supported image becomes a new
+  // document. Both guard unsaved changes. `dropActive` drives a hint overlay.
+  let dropActive = $state(false);
+  const IMAGE_EXTS = ['png', 'jpg', 'jpeg', 'webp', 'bmp', 'gif'];
+
+  async function openDroppedFile(path: string) {
+    const ext = path.split('.').pop()?.toLowerCase() ?? '';
+    if (ext === 'capix') {
+      await guardUnsaved(() => openCapix(path));
+    } else if (IMAGE_EXTS.includes(ext)) {
+      await guardUnsaved(() => openImageAsDocument(path));
+    }
+    // Silently ignore unsupported types.
+  }
+
   onMount(() => {
     let unlisten: (() => void) | undefined;
     startAiListener().then(fn => { unlisten = fn; });
+
+    // OS file drag-drop (Tauri webview event). `enter`/`over` show the hint,
+    // `drop` opens the first dropped file, `leave`/`cancel` hide the hint.
+    let unlistenDrop: (() => void) | undefined;
+    getCurrentWebview().onDragDropEvent((event) => {
+      const p = event.payload;
+      if (p.type === 'enter' || p.type === 'over') {
+        dropActive = true;
+      } else if (p.type === 'drop') {
+        dropActive = false;
+        if (p.paths && p.paths.length > 0) void openDroppedFile(p.paths[0]);
+      } else {
+        dropActive = false;
+      }
+    }).then(fn => { unlistenDrop = fn; }).catch(err => {
+      console.warn('Failed to register drag-drop listener:', err);
+    });
     editor.loadKeybindings(defaultKeybindings());
     editor.loadSwatches(DEFAULT_SWATCHES);
     editor.loadLayout();
@@ -166,6 +201,7 @@
 
     return () => {
       unlisten?.();
+      unlistenDrop?.();
       window.removeEventListener('keydown', handleKeydown);
       document.removeEventListener('pointermove', onDocPointerMove);
       document.removeEventListener('pointerup', onDocPointerUp);
@@ -199,6 +235,12 @@
     if (editor.hasBezierPending) {
       if (e.key === 'Enter') { e.preventDefault(); editor.confirmBezierFn?.(); return; }
       if (e.key === 'Escape') { e.preventDefault(); editor.cancelBezierFn?.(); return; }
+    }
+
+    // Pending polygonal lasso: Enter closes the polygon, Esc cancels it.
+    if (editor.hasPolyLassoPending) {
+      if (e.key === 'Enter') { e.preventDefault(); editor.confirmPolyLassoFn?.(); return; }
+      if (e.key === 'Escape') { e.preventDefault(); editor.cancelPolyLassoFn?.(); return; }
     }
 
     // Pending Ctrl+Shift curve stroke: Enter bakes, Esc cancels.
@@ -270,6 +312,13 @@
   <StatusBar />
 </div>
 
+<!-- OS file drag-drop hint overlay. -->
+{#if dropActive}
+  <div class="drop-overlay">
+    <div class="drop-box">拖放以打开图片 / .capix 文件</div>
+  </div>
+{/if}
+
 <!-- Floating panels live outside the flex layout so they overlay the canvas. -->
 {#each editor.panelsInZone('floating') as id (id)}
   <Panel {id} title={PANEL_TITLES[id] ?? id} dragging={editor.dragPanelId === id}>
@@ -338,6 +387,20 @@
     flex-direction: column;
     width: 100%;
     height: 100%;
+  }
+  .drop-overlay {
+    position: fixed; inset: 0; z-index: 5000;
+    display: flex; align-items: center; justify-content: center;
+    background: rgba(0, 0, 0, 0.45);
+    pointer-events: none;
+  }
+  .drop-box {
+    padding: 24px 40px;
+    border: 2px dashed var(--accent);
+    border-radius: 10px;
+    background: var(--bg-secondary);
+    color: var(--text-primary);
+    font-size: 15px;
   }
   .main-area {
     display: flex;

@@ -1,8 +1,9 @@
-import { createDocument, HistoryManager } from '../engine';
+import { createDocument, createLayer, HistoryManager } from '../engine';
 import type { Document, Layer, Command, LayerStyle } from '../engine';
 import { buildEffectTextures, hasActiveStyle } from '../engine/layer-effects';
 import { solidFill } from '../engine/fill';
 import { hexToRgb } from '../engine/stroke';
+import { blendModeToInt, compositeBlendInto } from '../engine/blending';
 import {
   beginPixelEdit, commit as commitPixelEdit, type PixelEditToken,
 } from '../engine/history-pixels';
@@ -21,7 +22,7 @@ import {
 import { bridge } from '../bridge';
 import {
   selectAll as maskSelectAll, invert as maskInvert, isEmpty as maskIsEmpty,
-  shift as maskShift, type SelectionMask,
+  shift as maskShift, combineMasks, type SelectionMask, type SelectionOp,
 } from '../engine/selection';
 
 // Re-blit a layer's off-canvas source cache into the canvas region it now
@@ -96,6 +97,15 @@ class EditorState {
   // Marquee tool options.
   marqueeShape = $state<'rect' | 'ellipse'>('rect');
   marqueeFeather = $state(0);
+
+  // Lasso tool mode: 'free' = drag a freehand path (default);
+  // 'polygon' = click to place straight-edge vertices (PS polygonal lasso).
+  lassoMode = $state<'free' | 'polygon'>('free');
+
+  // Shared across all selection tools (marquee / lasso / wand): how a freshly
+  // drawn selection combines with the existing one. 'new' replaces (default),
+  // 'add' unions, 'subtract' removes.
+  selectionMode = $state<SelectionOp>('new');
 
   // Paint-bucket tool options.
   bucketTolerance = $state(32);
@@ -642,6 +652,12 @@ class EditorState {
   confirmBezierFn: (() => void) | null = null;
   cancelBezierFn: (() => void) | null = null;
 
+  // Polygonal lasso: vertices are being placed by clicking. App.svelte's
+  // Enter/Esc handler closes/cancels the polygon via these callbacks.
+  hasPolyLassoPending = $state(false);
+  confirmPolyLassoFn: (() => void) | null = null;
+  cancelPolyLassoFn: (() => void) | null = null;
+
   // Ctrl+Shift curve stroke on the brush/pencil/eraser: a curved stroke path is
   // being adjusted. App.svelte's Enter/Esc handler confirms/cancels via these.
   hasCurvePending = $state(false);
@@ -704,6 +720,14 @@ class EditorState {
   clearSelection() {
     this._selection = null;
     this.selectionVersion++;
+  }
+
+  // Apply a freshly-drawn selection mask, combining it with the current
+  // selection per the given op (defaults to the shared `selectionMode`). This
+  // is the single entry point every selection tool goes through so add/subtract
+  // work uniformly. Passing 'new' is equivalent to setSelection.
+  applySelection(mask: SelectionMask, op: SelectionOp = this.selectionMode) {
+    this.setSelection(combineMasks(this._selection, mask, op));
   }
 
   selectAll() {
@@ -816,11 +840,18 @@ class EditorState {
   }
 
   // One-shot helper for the command/scripted path: snapshot, run the mutation,
-  // commit — so any pixel edit becomes undoable with a single wrapper.
-  recordPixelEdit(description: string, mutate: () => void, layer: Layer | null = this.activeLayer) {
+  // commit — so any pixel edit becomes undoable with a single wrapper. If the
+  // mutation returns its dirty rect (shapes/curves/rasterizers already know it),
+  // commit skips the O(w*h) full-buffer diff scan and uses the rect directly.
+  recordPixelEdit(
+    description: string,
+    mutate: () => { minX: number; minY: number; maxX: number; maxY: number } | null | void,
+    layer: Layer | null = this.activeLayer,
+  ) {
     if (!layer) { mutate(); return; }
     const token = this.beginPixelEdit(layer);
-    mutate();
+    const dirty = mutate();
+    if (token && dirty) token.dirtyHint = dirty;
     this.commitPixelEdit(token, description);
   }
 
@@ -873,25 +904,38 @@ class EditorState {
     for (const l of this.doc.layers) if (hasActiveStyle(l.style)) this.rebuildLayerEffects(l.id);
   }
 
-  // Composite two layers (src over dst) into dst's pixel buffer.
-  // Both must be the same size (= document size). Respects src.opacity.
+  // Composite two layers (src over dst) into dst's pixel buffer using src's
+  // blend mode. Both must be the same size (= document size). Respects
+  // src.opacity.
   private _compositeSrcOverDst(dst: Layer, src: Layer) {
     if (!dst.pixels || !src.pixels) return;
-    const d = dst.pixels.data;
-    const s = src.pixels.data;
-    const op = src.opacity;
-    for (let i = 0; i < d.length; i += 4) {
-      const sa = (s[i + 3] / 255) * op;
-      if (sa <= 0) continue;
-      const da = d[i + 3] / 255;
-      const outA = sa + da * (1 - sa);
-      if (outA <= 0) continue;
-      const inv = 1 / outA;
-      d[i]     = (s[i]     * sa + d[i]     * da * (1 - sa)) * inv;
-      d[i + 1] = (s[i + 1] * sa + d[i + 1] * da * (1 - sa)) * inv;
-      d[i + 2] = (s[i + 2] * sa + d[i + 2] * da * (1 - sa)) * inv;
-      d[i + 3] = Math.round(outA * 255);
-    }
+    compositeBlendInto(dst.pixels.data, src.pixels.data, src.opacity, blendModeToInt(src.blendMode));
+  }
+
+  // Duplicate a layer in place: a full pixel copy inserted directly above the
+  // original, carrying over opacity / blend mode / style / source cache, and
+  // made active. Like PS's "Duplicate Layer". Structural (not undoable), matches
+  // add/delete layer. Returns the new layer's id.
+  duplicateLayer(id: string | null = this.doc.activeLayerId): string | null {
+    const idx = this.doc.layers.findIndex(l => l.id === id);
+    if (idx < 0) return null;
+    const src = this.doc.layers[idx];
+    const copy = createLayer(this.doc.width, this.doc.height, `${src.name} 拷贝`);
+    if (src.pixels && copy.pixels) copy.pixels.data.set(src.pixels.data);
+    copy.visible = src.visible;
+    copy.locked = src.locked;
+    copy.opacity = src.opacity;
+    copy.blendMode = src.blendMode;
+    // Deep-clone the style so editing one layer's style won't mutate the other.
+    copy.style = src.style ? structuredClone(src.style) : null;
+    if (src.source) copy.source = { ...src.source, data: src.source.data.slice() };
+    this.doc.layers.splice(idx + 1, 0, copy);
+    this.doc.activeLayerId = copy.id;
+    bridge.uploadLayer(copy.id, copy.pixels!);
+    this.rebuildLayerEffects(copy.id);
+    this.dirty = true;
+    this.notifyDocChanged();
+    return copy.id;
   }
 
   // Merge active layer down onto the one below it.
@@ -914,6 +958,7 @@ class EditorState {
     bridge.removeLayer(upper.id);
     this.doc.activeLayerId = lower.id;
     this.dirty = true;
+    this.notifyDocChanged();
   }
 
   // Merge all visible layers into one, keeping the bottom-most layer.
@@ -927,20 +972,7 @@ class EditorState {
     const merged = new ImageData(w, h);
     const out = merged.data;
     for (const layer of visible) {
-      const s = layer.pixels!.data;
-      const op = layer.opacity;
-      for (let i = 0; i < out.length; i += 4) {
-        const sa = (s[i + 3] / 255) * op;
-        if (sa <= 0) continue;
-        const da = out[i + 3] / 255;
-        const outA = sa + da * (1 - sa);
-        if (outA <= 0) continue;
-        const inv = 1 / outA;
-        out[i]     = (s[i]     * sa + out[i]     * da * (1 - sa)) * inv;
-        out[i + 1] = (s[i + 1] * sa + out[i + 1] * da * (1 - sa)) * inv;
-        out[i + 2] = (s[i + 2] * sa + out[i + 2] * da * (1 - sa)) * inv;
-        out[i + 3] = Math.round(outA * 255);
-      }
+      compositeBlendInto(out, layer.pixels!.data, layer.opacity, blendModeToInt(layer.blendMode));
     }
 
     // Write result into the bottom visible layer and remove the rest.
@@ -959,6 +991,7 @@ class EditorState {
     }
     this.doc.activeLayerId = bottom.id;
     this.dirty = true;
+    this.notifyDocChanged();
   }
 
   // Console panel visibility (backtick key / menu). Shows it in the bottom zone.

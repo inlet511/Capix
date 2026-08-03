@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { editor } from '../stores/editor.svelte';
-  import { createLayer, type Layer } from '../engine';
+  import { createLayer, BLEND_MODES, type Layer, type BlendMode } from '../engine';
   import { bridge } from '../bridge';
 
   // Thumbnail size (px). Small, fits the 32px row cell at 2x for crispness.
@@ -71,6 +71,31 @@
     if (layer) { layer.visible = !layer.visible; editor.notifyDocChanged(); }
   }
 
+  function setBlendMode(mode: BlendMode) {
+    const layer = editor.activeLayer;
+    if (!layer) return;
+    layer.blendMode = mode;
+    editor.dirty = true;
+    editor.notifyDocChanged();
+  }
+
+  // Scroll wheel over the blend-mode select cycles through the modes (wheel down
+  // = next mode, up = previous), clamped to the ends. Prevents the panel from
+  // scrolling while doing so.
+  function onBlendWheel(e: WheelEvent) {
+    const layer = editor.activeLayer;
+    if (!layer) return;
+    e.preventDefault();
+    const cur = BLEND_MODES.findIndex(m => m.mode === layer.blendMode);
+    const next = Math.max(0, Math.min(BLEND_MODES.length - 1,
+      (cur < 0 ? 0 : cur) + (e.deltaY > 0 ? 1 : -1)));
+    if (next !== cur) setBlendMode(BLEND_MODES[next].mode);
+  }
+
+  function duplicateLayer() {
+    editor.duplicateLayer();
+  }
+
   // Context menu state
   let ctxMenu = $state<{ x: number; y: number; layerId: string } | null>(null);
 
@@ -127,6 +152,7 @@
   <div class="ctx-backdrop" onclick={closeCtx}></div>
   <div class="ctx-menu" style="left:{ctxMenu.x}px; top:{ctxMenu.y}px;">
     <button class="ctx-item" onclick={() => { const id = ctxMenu!.layerId; closeCtx(); startRename(id); }}>重命名…</button>
+    <button class="ctx-item" onclick={() => { const id = ctxMenu!.layerId; closeCtx(); editor.duplicateLayer(id); }}>复制图层</button>
     <button class="ctx-item" onclick={() => { const id = ctxMenu!.layerId; closeCtx(); editor.selectLayerPixels(id); }}>选择图层像素</button>
     <div class="ctx-sep"></div>
     <button class="ctx-item" onclick={() => { closeCtx(); editor.openDialog('layer-style'); }}>图层样式…</button>
@@ -141,6 +167,17 @@
 
 <div class="panel">
   <div class="layer-props">
+    <label class="blend">
+      模式
+      <select value={editor.activeLayer?.blendMode ?? 'normal'}
+        disabled={!editor.activeLayer}
+        onwheel={onBlendWheel}
+        onchange={(e) => setBlendMode(e.currentTarget.value as BlendMode)}>
+        {#each BLEND_MODES as bm (bm.mode)}
+          <option value={bm.mode}>{bm.label}</option>
+        {/each}
+      </select>
+    </label>
     <label>
       不透明度
       <input type="range" min="0" max="100"
@@ -196,6 +233,8 @@
 
   <div class="layer-actions">
     <button onclick={addLayer} title="新建图层">＋</button>
+    <button onclick={duplicateLayer} title="复制图层"
+            disabled={!editor.activeLayer}>⧉</button>
     <button onclick={deleteLayer} title="删除图层">🗑</button>
   </div>
 </div>
@@ -210,6 +249,13 @@
     display: flex; align-items: center; gap: 8px;
     font-size: 11px; color: var(--text-secondary);
   }
+  .layer-props label.blend { margin-bottom: 6px; }
+  .layer-props select {
+    flex: 1; font-size: 11px;
+    background: var(--bg-tertiary); color: var(--text-primary);
+    border: 1px solid var(--border); border-radius: 3px; padding: 2px 4px;
+  }
+  .layer-props select:disabled { opacity: 0.5; }
   .layer-props input[type=range] { flex: 1; }
   .layer-list { flex: 1; overflow-y: auto; padding: 4px; }
   .layer-item {

@@ -2,12 +2,13 @@
   import { onMount, tick } from 'svelte';
   import { editor } from '../stores/editor.svelte';
   import { Renderer } from '../canvas/renderer';
-  import { StrokeSession, hexToRgb, bucketFill, solidFill, type StrokeOptions } from '../engine';
+  import { StrokeSession, hexToRgb, bucketFill, solidFill, blendModeToInt, type StrokeOptions } from '../engine';
   import { rasterizeShape, rasterizeBezier, type ShapeStyle } from '../engine/shapes';
   import { shiftPixels, liftSelection, pasteFloat } from '../engine/transform';
   import { rasterizeText, blitText } from '../engine/text';
   import {
     rasterizeRect, rasterizeEllipse, rasterizePolygon, magicWandSelect, boundarySegments,
+    type SelectionOp,
   } from '../engine/selection';
   import type { PixelEditToken } from '../engine/history-pixels';
   import { bridge } from '../bridge';
@@ -65,6 +66,23 @@
   // DOM handles + OptionsBar react.
   let bezier = $state<{ ax: number; ay: number; hx: number; hy: number }[] | null>(null);
   let bezierDrag = false;   // true while dragging out a handle for the last anchor
+  // Grabbing an existing anchor or one of its handles to re-edit the pending
+  // path (i = anchor index, part = which point). Independent of bezierDrag,
+  // which is only the initial placement drag.
+  let bezierEdit: { i: number; part: 'a' | 'in' | 'out' } | null = null;
+  // Screen-space radius for grabbing an anchor/handle dot.
+  const BEZIER_HIT_PX = 7;
+  // True while hovering an anchor/handle so the cursor shows it's draggable.
+  let bezierHoverPoint = $state(false);
+  // Whether the pending path is closed (loop back to the first anchor). Set by
+  // clicking near the first anchor; the path stays editable/pending until the
+  // user bakes it with Enter / the options-bar button.
+  let bezierClosed = $state(false);
+  // Screen-space radius within which a click on the first anchor closes the path.
+  const BEZIER_CLOSE_PX = 10;
+  // True when the cursor is near the first anchor so a click would close the
+  // path (drives a cursor hint + a highlighted close ring, like the poly lasso).
+  let bezierNearStart = $state(false);
   // Mirror pending-bezier state to the store so App's Enter/Esc handler works.
   $effect(() => { editor.hasBezierPending = !!bezier && bezier.length > 0; });
   // Leaving the curve tool with an unfinished path commits it (like clicking away).
@@ -74,6 +92,30 @@
 
   // Lasso freehand path (flat [x0,y0,x1,y1,...] in document coords).
   let lasso: number[] | null = null;
+
+  // Polygonal lasso: vertices placed by clicking (flat [x0,y0,...] in doc
+  // coords). Closed on double-click / Enter / clicking near the first vertex,
+  // cancelled on Esc. $state so the overlay reacts. Screen-space distance (px)
+  // within which a click on the first vertex closes the polygon.
+  let polyLasso = $state<number[] | null>(null);
+  const POLY_CLOSE_PX = 10;
+  // True when the cursor is hovering near the polygon's first vertex (within
+  // POLY_CLOSE_PX) so clicking would close it — drives a cursor hint + a
+  // highlighted close ring in the overlay.
+  let polyNearStart = $state(false);
+
+  // The selection combine op captured at the start of a marquee/lasso gesture
+  // (modifiers can change mid-drag, so we lock it at pointerdown). Polygon lasso
+  // captures it when the first vertex is placed.
+  let gestureSelOp: SelectionOp = 'new';
+  // Mirror pending state to the store so App's Enter/Esc handler can drive it.
+  $effect(() => { editor.hasPolyLassoPending = !!polyLasso && polyLasso.length >= 2; });
+  // Leaving the lasso tool (or switching to freehand mode) with an unfinished
+  // polygon closes it (like clicking away), matching the curve tool.
+  $effect(() => {
+    if ((editor.activeTool !== 'lasso' || editor.lassoMode !== 'polygon')
+        && polyLasso && polyLasso.length > 0) confirmPolyLasso();
+  });
 
   // Crop drag rect while first dragging out the box (document coords). Once the
   // drag ends this becomes null and `cropRect` (the pending, adjustable rect)
@@ -158,6 +200,8 @@
     };
     editor.confirmBezierFn = confirmBezier;
     editor.cancelBezierFn  = cancelBezier;
+    editor.confirmPolyLassoFn = confirmPolyLasso;
+    editor.cancelPolyLassoFn  = cancelPolyLasso;
     editor.confirmCurveFn = confirmCurve;
     editor.cancelCurveFn  = cancelCurve;
     editor.beginTextFn = (x, y, w, h) => {
@@ -195,10 +239,12 @@
     for (const l of editor.doc.layers) {
       const ox = layerFollows(l.id) ? editor.moveOffsetX : 0;
       const oy = layerFollows(l.id) ? editor.moveOffsetY : 0;
+      // Layer styles composite normal (blendMode 0); only the layer body uses
+      // its own blend mode, matching the CPU export path.
       if (l._fxBelow) {
         list.push({ id: editor.fxBelowId(l.id), visible: l.visible, opacity: l.opacity, blendMode: 0, offsetX: ox, offsetY: oy });
       }
-      list.push({ id: l.id, visible: l.visible, opacity: l.opacity, blendMode: 0, offsetX: ox, offsetY: oy });
+      list.push({ id: l.id, visible: l.visible, opacity: l.opacity, blendMode: blendModeToInt(l.blendMode), offsetX: ox, offsetY: oy });
       if (l._fxAbove) {
         list.push({ id: editor.fxAboveId(l.id), visible: l.visible, opacity: l.opacity, blendMode: 0, offsetX: ox, offsetY: oy });
       }
@@ -231,6 +277,16 @@
       animId = requestAnimationFrame(frame);
     };
     animId = requestAnimationFrame(frame);
+  }
+
+  // The selection combine op for a gesture: keyboard modifiers override the
+  // OptionsBar mode (PS-style — Shift adds, Alt subtracts), so power users can
+  // add/subtract without leaving 'new' mode. Falls back to editor.selectionMode.
+  function selectionOpFor(e: { shiftKey: boolean; altKey: boolean }): SelectionOp {
+    if (e.shiftKey && e.altKey) return 'intersect';
+    if (e.shiftKey) return 'add';
+    if (e.altKey) return 'subtract';
+    return editor.selectionMode;
   }
 
   // Map a document-space point to a screen-space point (inverse of screenToDoc).
@@ -349,12 +405,17 @@
         out: docToScreen(p.ax + p.hx, p.ay + p.hy, vw, vh),
         in: docToScreen(p.ax - p.hx, p.ay - p.hy, vw, vh),
       }));
-      // Curve through anchors using each anchor's out/in handles.
+      // Curve through anchors using each anchor's out/in handles. When closed,
+      // also draw the segment from the last anchor back to the first.
       const drawCurve = () => {
         ctx.beginPath();
         ctx.moveTo(scr[0].a.x, scr[0].a.y);
         for (let i = 0; i + 1 < scr.length; i++) {
           ctx.bezierCurveTo(scr[i].out.x, scr[i].out.y, scr[i + 1].in.x, scr[i + 1].in.y, scr[i + 1].a.x, scr[i + 1].a.y);
+        }
+        if (bezierClosed && scr.length >= 2) {
+          const a = scr[scr.length - 1], n = scr[0];
+          ctx.bezierCurveTo(a.out.x, a.out.y, n.in.x, n.in.y, n.a.x, n.a.y);
         }
       };
       ctx.save();
@@ -367,6 +428,11 @@
         for (const pt of [s.a, s.in, s.out]) {
           ctx.beginPath(); ctx.arc(pt.x, pt.y, 3, 0, Math.PI * 2); ctx.fill();
         }
+      }
+      // Highlight the first anchor when hovering it would close the path.
+      if (bezierNearStart && scr.length >= 2) {
+        ctx.strokeStyle = '#3fb950'; ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.arc(scr[0].a.x, scr[0].a.y, 6, 0, Math.PI * 2); ctx.stroke();
       }
       ctx.restore();
     }
@@ -411,6 +477,40 @@
       ctx.lineDashOffset = 4;
       ctx.stroke();
       ctx.setLineDash([]);
+    }
+
+    // Polygonal lasso preview: placed edges + a rubber-band segment to the
+    // cursor, with a marker on each vertex and a ring on the first (click there
+    // to close). Dashed white/black so it reads on any background.
+    if (polyLasso && polyLasso.length >= 2) {
+      const pts: { x: number; y: number }[] = [];
+      for (let i = 0; i < polyLasso.length; i += 2)
+        pts.push(docToScreen(polyLasso[i], polyLasso[i + 1], vw, vh));
+
+      ctx.beginPath();
+      ctx.moveTo(pts[0].x, pts[0].y);
+      for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+      // Rubber-band line from the last vertex to the current cursor.
+      if (cursorDoc) {
+        const c = docToScreen(cursorDoc.x, cursorDoc.y, vw, vh);
+        ctx.lineTo(c.x, c.y);
+      }
+      ctx.lineWidth = 1;
+      ctx.setLineDash([4, 4]);
+      ctx.strokeStyle = '#ffffff'; ctx.lineDashOffset = 0; ctx.stroke();
+      ctx.strokeStyle = '#000000'; ctx.lineDashOffset = 4; ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Vertex markers; the first vertex is the close target — it grows and
+      // turns accent-colored when the cursor is near enough to close.
+      for (let i = 0; i < pts.length; i++) {
+        const isCloseTarget = i === 0 && polyNearStart && pts.length >= 2;
+        const r = i === 0 ? (isCloseTarget ? 6 : 4) : 2.5;
+        ctx.beginPath();
+        ctx.arc(pts[i].x, pts[i].y, r, 0, Math.PI * 2);
+        ctx.fillStyle = isCloseTarget ? '#4aa3ff' : '#ffffff'; ctx.fill();
+        ctx.lineWidth = isCloseTarget ? 2 : 1; ctx.strokeStyle = '#000000'; ctx.stroke();
+      }
     }
 
     // Crop preview: darken everything outside the crop rect, outline the rect,
@@ -850,6 +950,7 @@
       s.begin(points[0].x, points[0].y);
       for (let i = 1; i < points.length; i++) s.to(points[i].x, points[i].y);
       renderer.updateLayerTexture(layer.id, layer.pixels!);
+      return s.hasDirty ? { ...s.dirty } : null;
     }, layer);
   }
 
@@ -928,6 +1029,7 @@
           dirty.minX, dirty.minY, dirty.maxX - dirty.minX + 1, dirty.maxY - dirty.minY + 1,
         );
       }
+      return dirty;
     }, layer);
   }
 
@@ -935,7 +1037,8 @@
   // control list and rasterize (需求9).
   function confirmBezier() {
     const b = bezier;
-    bezier = null; bezierDrag = false;
+    const close = bezierClosed;
+    bezier = null; bezierDrag = false; bezierNearStart = false; bezierClosed = false;
     if (!b || b.length < 2) return;
     const layer = editor.activeLayer;
     if (!layer || !layer.pixels || layer.locked) return;
@@ -946,6 +1049,13 @@
       points.push({ x: a.ax + a.hx, y: a.ay + a.hy });   // a out
       points.push({ x: n.ax - n.hx, y: n.ay - n.hy });   // n in
       points.push({ x: n.ax, y: n.ay });                 // n anchor
+    }
+    // Closing segment: last anchor's out-handle → first anchor's in-handle → first.
+    if (close && b.length >= 2) {
+      const a = b[b.length - 1], n = b[0];
+      points.push({ x: a.ax + a.hx, y: a.ay + a.hy });
+      points.push({ x: n.ax - n.hx, y: n.ay - n.hy });
+      points.push({ x: n.ax, y: n.ay });
     }
     editor.recordPixelEdit('曲线', () => {
       const dirty = rasterizeBezier(layer.pixels!, editor.doc.width, editor.doc.height,
@@ -965,10 +1075,23 @@
           dirty.minX, dirty.minY, dirty.maxX - dirty.minX + 1, dirty.maxY - dirty.minY + 1,
         );
       }
+      return dirty;
     }, layer);
   }
 
-  function cancelBezier() { bezier = null; bezierDrag = false; }
+  function cancelBezier() { bezier = null; bezierDrag = false; bezierNearStart = false; bezierClosed = false; }
+
+  // Close the pending polygonal lasso into a selection. Needs at least 3 points
+  // to enclose an area; fewer is treated as a stray click and clears nothing.
+  function confirmPolyLasso() {
+    const pts = polyLasso;
+    polyLasso = null;
+    polyNearStart = false;
+    if (!pts || pts.length < 6) return;
+    editor.applySelection(rasterizePolygon(editor.doc.width, editor.doc.height, pts), gestureSelOp);
+  }
+
+  function cancelPolyLasso() { polyLasso = null; polyNearStart = false; }
 
   function handlePointerDown(e: PointerEvent) {
     const rect = containerEl.getBoundingClientRect();
@@ -1008,6 +1131,7 @@
     if (e.button === 0 && editor.activeTool === 'marquee') {
       canvasEl.setPointerCapture(e.pointerId);
       const p = screenToDoc(sx, sy);
+      gestureSelOp = selectionOpFor(e);
       marquee = { x0: p.x, y0: p.y, x1: p.x, y1: p.y };
       return;
     }
@@ -1024,6 +1148,41 @@
     if (e.button === 0 && editor.activeTool === 'curve') {
       const layer = editor.activeLayer;
       if (!layer || !layer.pixels || layer.locked) return;
+      // Grabbing an existing handle always re-edits curvature (takes priority
+      // over closing/appending), so the path stays adjustable after placing or
+      // closing it. Screen-space thresholds keep this zoom-independent.
+      if (bezier && bezier.length > 0) {
+        for (let i = 0; i < bezier.length; i++) {
+          const pt = bezier[i];
+          const out = docToScreen(pt.ax + pt.hx, pt.ay + pt.hy, rect.width, rect.height);
+          const inn = docToScreen(pt.ax - pt.hx, pt.ay - pt.hy, rect.width, rect.height);
+          if (Math.hypot(sx - out.x, sy - out.y) <= BEZIER_HIT_PX) { bezierEdit = { i, part: 'out' }; canvasEl.setPointerCapture(e.pointerId); return; }
+          if (Math.hypot(sx - inn.x, sy - inn.y) <= BEZIER_HIT_PX) { bezierEdit = { i, part: 'in' }; canvasEl.setPointerCapture(e.pointerId); return; }
+        }
+      }
+
+      // Clicking near the first anchor closes the path (PS style). This only
+      // marks it closed and keeps it pending/editable — baking happens later on
+      // Enter / the options-bar button.
+      if (bezier && bezier.length >= 2 && !bezierClosed) {
+        const first = docToScreen(bezier[0].ax, bezier[0].ay, rect.width, rect.height);
+        if (Math.hypot(sx - first.x, sy - first.y) <= BEZIER_CLOSE_PX) {
+          bezierClosed = true;
+          bezierNearStart = false;
+          return;
+        }
+      }
+
+      // Grabbing an anchor body moves it (after handles/closing are ruled out).
+      if (bezier && bezier.length > 0) {
+        for (let i = 0; i < bezier.length; i++) {
+          const a = docToScreen(bezier[i].ax, bezier[i].ay, rect.width, rect.height);
+          if (Math.hypot(sx - a.x, sy - a.y) <= BEZIER_HIT_PX) { bezierEdit = { i, part: 'a' }; canvasEl.setPointerCapture(e.pointerId); return; }
+        }
+      }
+
+      // Once closed, the path is a fixed loop — no new anchors get appended.
+      if (bezierClosed) return;
       canvasEl.setPointerCapture(e.pointerId);
       const p = screenToDoc(sx, sy);
       // Add a new anchor with zero-length handles; dragging shapes its curvature.
@@ -1033,8 +1192,26 @@
       return;
     }
 
+    if (e.button === 0 && editor.activeTool === 'lasso' && editor.lassoMode === 'polygon') {
+      const p = screenToDoc(sx, sy);
+      // Clicking near the first vertex closes the polygon (PS style). Use a
+      // screen-space threshold so it's zoom-independent.
+      if (polyLasso && polyLasso.length >= 4) {
+        const first = docToScreen(polyLasso[0], polyLasso[1], rect.width, rect.height);
+        if (Math.hypot(sx - first.x, sy - first.y) <= POLY_CLOSE_PX) {
+          confirmPolyLasso();
+          return;
+        }
+      }
+      // Capture the combine op on the first vertex (modifiers held then win).
+      if (!polyLasso || polyLasso.length === 0) gestureSelOp = selectionOpFor(e);
+      polyLasso = [...(polyLasso ?? []), p.x, p.y];
+      return;
+    }
+
     if (e.button === 0 && editor.activeTool === 'lasso') {
       canvasEl.setPointerCapture(e.pointerId);
+      gestureSelOp = selectionOpFor(e);
       const p = screenToDoc(sx, sy);
       lasso = [p.x, p.y];
       return;
@@ -1072,7 +1249,7 @@
         layer.pixels.data, editor.doc.width, editor.doc.height,
         p.x, p.y, editor.wandTolerance,
       );
-      editor.setSelection(mask);
+      editor.applySelection(mask, selectionOpFor(e));
       return;
     }
 
@@ -1168,6 +1345,41 @@
     // draws the ring for paint tools).
     cursorDoc = screenToDoc(sx, sy);
 
+    // Polygonal lasso: flag when the cursor is close enough to the first vertex
+    // that a click would close the path (cursor hint + overlay ring highlight).
+    if (polyLasso && polyLasso.length >= 4) {
+      const first = docToScreen(polyLasso[0], polyLasso[1], containerRect.width, containerRect.height);
+      polyNearStart = Math.hypot(sx - first.x, sy - first.y) <= POLY_CLOSE_PX;
+    } else if (polyNearStart) {
+      polyNearStart = false;
+    }
+
+    // Bézier curve: flag hovering an anchor/handle (draggable cursor), and
+    // whether the cursor is near the first anchor so a click would close the
+    // path (cursor hint + overlay ring highlight).
+    if (bezier && bezier.length > 0 && editor.activeTool === 'curve' && !bezierDrag && !bezierEdit) {
+      let onPoint = false;
+      for (const pt of bezier) {
+        const a = docToScreen(pt.ax, pt.ay, containerRect.width, containerRect.height);
+        const out = docToScreen(pt.ax + pt.hx, pt.ay + pt.hy, containerRect.width, containerRect.height);
+        const inn = docToScreen(pt.ax - pt.hx, pt.ay - pt.hy, containerRect.width, containerRect.height);
+        if (Math.hypot(sx - a.x, sy - a.y) <= BEZIER_HIT_PX ||
+            Math.hypot(sx - out.x, sy - out.y) <= BEZIER_HIT_PX ||
+            Math.hypot(sx - inn.x, sy - inn.y) <= BEZIER_HIT_PX) { onPoint = true; break; }
+      }
+      bezierHoverPoint = onPoint;
+      // Close-ring: only when not already closed and hovering the first anchor.
+      if (bezier.length >= 2 && !bezierClosed) {
+        const first = docToScreen(bezier[0].ax, bezier[0].ay, containerRect.width, containerRect.height);
+        bezierNearStart = Math.hypot(sx - first.x, sy - first.y) <= BEZIER_CLOSE_PX;
+      } else {
+        bezierNearStart = false;
+      }
+    } else {
+      if (bezierNearStart) bezierNearStart = false;
+      if (bezierHoverPoint) bezierHoverPoint = false;
+    }
+
     if (isPanning) {
       editor.panX += e.clientX - lastMouse.x;
       editor.panY += e.clientY - lastMouse.y;
@@ -1219,6 +1431,21 @@
       a.hx = p.x - a.ax;
       a.hy = p.y - a.ay;
       bezier = [...bezier]; // trigger overlay/handles
+      return;
+    }
+
+    // Re-editing an existing anchor/handle of the pending path.
+    if (bezierEdit && bezier && editor.activeTool === 'curve') {
+      const p = screenToDoc(sx, sy);
+      const a = bezier[bezierEdit.i];
+      if (bezierEdit.part === 'a') {
+        a.ax = p.x; a.ay = p.y;                    // move the anchor, handles ride along
+      } else if (bezierEdit.part === 'out') {
+        a.hx = p.x - a.ax; a.hy = p.y - a.ay;      // out handle drives symmetric in handle
+      } else {
+        a.hx = a.ax - p.x; a.hy = a.ay - p.y;      // in handle is the mirror of out
+      }
+      bezier = [...bezier];
       return;
     }
 
@@ -1319,15 +1546,17 @@
     if (marquee) {
       const { x0, y0, x1, y1 } = marquee;
       marquee = null;
-      // A click without a drag clears the selection; a real drag commits it.
+      // A click without a drag clears the selection (only in 'new' op; in
+      // add/subtract a stray click leaves the existing selection alone). A real
+      // drag combines per the op captured at gesture start.
       if (Math.abs(x1 - x0) < 1 || Math.abs(y1 - y0) < 1) {
-        editor.clearSelection();
+        if (gestureSelOp === 'new') editor.clearSelection();
       } else {
         const feather = editor.marqueeFeather;
         const mask = editor.marqueeShape === 'ellipse'
           ? rasterizeEllipse(editor.doc.width, editor.doc.height, x0, y0, x1, y1, feather)
           : rasterizeRect(editor.doc.width, editor.doc.height, x0, y0, x1, y1, feather);
-        editor.setSelection(mask);
+        editor.applySelection(mask, gestureSelOp);
       }
     }
 
@@ -1342,14 +1571,20 @@
       bezierDrag = false;
     }
 
+    if (bezierEdit) {
+      // Finished re-editing an existing anchor/handle.
+      bezierEdit = null;
+    }
+
     if (lasso) {
       const pts = lasso;
       lasso = null;
-      // Fewer than 6 values (3 points) can't enclose an area; treat as click.
+      // Fewer than 6 values (3 points) can't enclose an area; treat as click
+      // (clears only in 'new' op, matching the marquee).
       if (pts.length < 6) {
-        editor.clearSelection();
+        if (gestureSelOp === 'new') editor.clearSelection();
       } else {
-        editor.setSelection(rasterizePolygon(editor.doc.width, editor.doc.height, pts));
+        editor.applySelection(rasterizePolygon(editor.doc.width, editor.doc.height, pts), gestureSelOp);
       }
     }
 
@@ -1403,11 +1638,16 @@
 <div class="canvas-container" bind:this={containerEl}>
   <canvas bind:this={canvasEl}
           class:brush-cursor={editor.activeTool === 'brush' || editor.activeTool === 'eraser' || editor.activeTool === 'pencil'}
+          class:poly-close={polyNearStart || bezierNearStart}
+          class:point-grab={bezierHoverPoint}
           onwheel={handleWheel}
           onpointerdown={handlePointerDown}
           onpointermove={handlePointerMove}
           onpointerup={handlePointerUp}
-          ondblclick={() => { if (editor.activeTool === 'curve') confirmBezier(); }}
+          ondblclick={() => {
+            if (editor.activeTool === 'curve') confirmBezier();
+            else if (editor.activeTool === 'lasso' && editor.lassoMode === 'polygon') confirmPolyLasso();
+          }}
           onpointerleave={() => { cursorDoc = null; }}></canvas>
   <canvas class="overlay" bind:this={overlayEl}></canvas>
 
@@ -1513,6 +1753,10 @@
   }
   /* Paint tools hide the OS cursor so only the brush ring shows (PS-style). */
   canvas.brush-cursor { cursor: none; }
+  /* Hovering the polygon lasso's start vertex: hint that a click will close it. */
+  canvas.poly-close { cursor: pointer; }
+  /* Hovering a Bézier anchor/handle: hint that it's draggable. */
+  canvas.point-grab { cursor: move; }
   canvas {
     position: absolute;
     top: 0;

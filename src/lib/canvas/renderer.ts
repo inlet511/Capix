@@ -44,6 +44,74 @@ void main() {
   fragColor = vec4(c.rgb, c.a * u_opacity);
 }`;
 
+// Offscreen compositing vertex shader: a full-target quad in document space (no
+// zoom/pan). The layer's content is shifted by u_layerOffset (doc pixels) via
+// the sampling UV, so a moved layer composites at its dragged position.
+const COMPOSITE_VERT_SRC = `#version 300 es
+layout(location = 0) in vec2 a_pos;
+layout(location = 1) in vec2 a_uv;
+uniform vec2 u_docSize;
+uniform vec2 u_layerOffset;
+out vec2 v_uv;        // backdrop / target coord (0..1)
+out vec2 v_layerUv;   // layer sampling coord (offset-shifted)
+void main() {
+  gl_Position = vec4(a_pos, 0.0, 1.0);
+  v_uv = a_uv;
+  v_layerUv = a_uv - u_layerOffset / u_docSize;
+}`;
+
+// Offscreen blend shader: composite one layer over the accumulated backdrop.
+// Both are straight-alpha; GL blending is OFF — all compositing is done here so
+// the backdrop can be read for separable blend modes. blendChannel() mirrors
+// engine/blending.ts exactly (same integer ids).
+const BLEND_FRAG_SRC = `#version 300 es
+precision highp float;
+in vec2 v_uv;
+in vec2 v_layerUv;
+uniform sampler2D u_backdrop;
+uniform sampler2D u_layer;
+uniform float u_opacity;
+uniform int u_blend;
+out vec4 fragColor;
+
+float blendChannel(int m, float b, float s) {
+  if (m == 1) return b * s;                                        // multiply
+  if (m == 2) return b + s - b * s;                                // screen
+  if (m == 3) return b <= 0.5 ? 2.0*b*s : 1.0 - 2.0*(1.0-b)*(1.0-s); // overlay
+  if (m == 4) return min(b, s);                                    // darken
+  if (m == 5) return max(b, s);                                    // lighten
+  if (m == 6) return s >= 1.0 ? 1.0 : min(1.0, b / (1.0 - s));     // color-dodge
+  if (m == 7) return s <= 0.0 ? 0.0 : 1.0 - min(1.0, (1.0-b) / s); // color-burn
+  if (m == 8) {                                                    // soft-light
+    if (s <= 0.5) return b - (1.0 - 2.0*s) * b * (1.0 - b);
+    float d = b <= 0.25 ? ((16.0*b - 12.0)*b + 4.0)*b : sqrt(b);
+    return b + (2.0*s - 1.0) * (d - b);
+  }
+  if (m == 9) return s <= 0.5 ? 2.0*s*b : 1.0 - 2.0*(1.0-s)*(1.0-b); // hard-light
+  if (m == 10) return abs(b - s);                                  // difference
+  return s;                                                        // normal
+}
+
+void main() {
+  vec4 bd = texture(u_backdrop, v_uv);
+  // Layer is transparent outside its 0..1 range (no edge smear from a moved layer).
+  vec4 ly = texture(u_layer, v_layerUv);
+  bool inside = v_layerUv.x >= 0.0 && v_layerUv.x <= 1.0 &&
+                v_layerUv.y >= 0.0 && v_layerUv.y <= 1.0;
+  float as = inside ? ly.a * u_opacity : 0.0;
+  float ab = bd.a;
+  float ao = as + ab * (1.0 - as);
+  if (ao <= 0.0) { fragColor = vec4(0.0); return; }
+  vec3 outc;
+  for (int c = 0; c < 3; c++) {
+    float s = ly[c];
+    float b = bd[c];
+    float cs = u_blend == 0 ? s : (1.0 - ab) * s + ab * blendChannel(u_blend, b, s);
+    outc[c] = (cs * as + b * ab * (1.0 - as)) / ao;
+  }
+  fragColor = vec4(outc, ao);
+}`;
+
 // Checkerboard shader: fills the document rect with a fixed-size screen-space
 // checker so transparent areas of the artwork read as "empty" (like PS) and the
 // document bounds stand out from the darker pasteboard. Screen-space (using
@@ -62,10 +130,13 @@ export class Renderer {
   private gl: WebGL2RenderingContext;
   private program: WebGLProgram;
   private checkerProgram: WebGLProgram;
+  private blendProgram: WebGLProgram;
   private quadVAO: WebGLVertexArrayObject;
   private layerTextures = new Map<string, WebGLTexture>();
   private framebuffer: WebGLFramebuffer;
-  private compositeTexture: WebGLTexture;
+  // Ping-pong document-sized targets: layers are composited one at a time,
+  // reading the previous accumulation as the backdrop and writing the next.
+  private compositeTex: [WebGLTexture, WebGLTexture];
   private width = 0;
   private height = 0;
 
@@ -79,9 +150,10 @@ export class Renderer {
     this.gl = gl;
     this.program = this.createProgram();
     this.checkerProgram = this.createProgram(CHECKER_FRAG_SRC);
+    this.blendProgram = this.createProgram(BLEND_FRAG_SRC, COMPOSITE_VERT_SRC);
     this.quadVAO = this.createQuad();
     this.framebuffer = gl.createFramebuffer()!;
-    this.compositeTexture = gl.createTexture()!;
+    this.compositeTex = [gl.createTexture()!, gl.createTexture()!];
   }
 
   resize(width: number, height: number) {
@@ -91,12 +163,16 @@ export class Renderer {
     this.canvas.width = width;
     this.canvas.height = height;
     gl.viewport(0, 0, width, height);
-    // Resize composite texture
-    gl.bindTexture(gl.TEXTURE_2D, this.compositeTexture);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0,
-      gl.RGBA, gl.UNSIGNED_BYTE, null);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    // Resize both ping-pong composite targets to the document size.
+    for (const tex of this.compositeTex) {
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0,
+        gl.RGBA, gl.UNSIGNED_BYTE, null);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    }
   }
 
   updateLayerTexture(layerId: string, pixels: ImageData) {
@@ -148,12 +224,19 @@ export class Renderer {
          zoom: number, panX: number, panY: number,
          viewWidth: number, viewHeight: number) {
     const gl = this.gl;
+
+    // Pass 1 (offscreen): flatten all visible layers into a single document-
+    // sized composite texture, blending each over the running backdrop so
+    // separable blend modes can read what's beneath them.
+    const composite = this.composite(layers);
+
     // Resize canvas to viewport
     if (this.canvas.width !== viewWidth || this.canvas.height !== viewHeight) {
       this.canvas.width = viewWidth;
       this.canvas.height = viewHeight;
-      gl.viewport(0, 0, viewWidth, viewHeight);
     }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, viewWidth, viewHeight);
 
     // Pasteboard colour (area outside the document).
     gl.clearColor(0.12, 0.12, 0.12, 1.0);
@@ -161,7 +244,7 @@ export class Renderer {
 
     gl.bindVertexArray(this.quadVAO);
 
-    // Pass 1: checkerboard filling the document rect, so transparent artwork
+    // Pass 2: checkerboard filling the document rect, so transparent artwork
     // reads as empty and the document bounds are visible against the pasteboard.
     gl.useProgram(this.checkerProgram);
     gl.uniform1f(gl.getUniformLocation(this.checkerProgram, 'u_zoom'), zoom);
@@ -171,42 +254,79 @@ export class Renderer {
     gl.uniform2f(gl.getUniformLocation(this.checkerProgram, 'u_layerOffset'), 0, 0);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
-    // Pass 2: composite the layers.
+    // Pass 3: present the flattened composite over the checker with the view
+    // transform. Straight-alpha source-over via fixed-function blending.
     gl.useProgram(this.program);
-
-    // Set view transform uniforms
-    const uZoom = gl.getUniformLocation(this.program, 'u_zoom');
-    const uPan = gl.getUniformLocation(this.program, 'u_pan');
-    const uViewSize = gl.getUniformLocation(this.program, 'u_viewSize');
-    const uDocSize = gl.getUniformLocation(this.program, 'u_docSize');
-    const uOpacity = gl.getUniformLocation(this.program, 'u_opacity');
-    const uLayerOffset = gl.getUniformLocation(this.program, 'u_layerOffset');
-
-    gl.uniform1f(uZoom, zoom);
-    gl.uniform2f(uPan, panX, panY);
-    gl.uniform2f(uViewSize, viewWidth, viewHeight);
-    gl.uniform2f(uDocSize, this.width, this.height);
+    gl.uniform1f(gl.getUniformLocation(this.program, 'u_zoom'), zoom);
+    gl.uniform2f(gl.getUniformLocation(this.program, 'u_pan'), panX, panY);
+    gl.uniform2f(gl.getUniformLocation(this.program, 'u_viewSize'), viewWidth, viewHeight);
+    gl.uniform2f(gl.getUniformLocation(this.program, 'u_docSize'), this.width, this.height);
+    gl.uniform2f(gl.getUniformLocation(this.program, 'u_layerOffset'), 0, 0);
+    gl.uniform1f(gl.getUniformLocation(this.program, 'u_opacity'), 1);
 
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-
-    for (const layer of layers) {
-      if (!layer.visible) continue;
-      const tex = this.layerTextures.get(layer.id);
-      if (!tex) continue;
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, tex);
-      gl.uniform1f(uOpacity, layer.opacity);
-      gl.uniform2f(uLayerOffset, layer.offsetX ?? 0, layer.offsetY ?? 0);
-      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-    }
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, composite);
+    gl.uniform1i(gl.getUniformLocation(this.program, 'u_tex'), 0);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
     gl.disable(gl.BLEND);
     gl.bindVertexArray(null);
   }
 
-  getPixels(): Uint8Array {
+  // Flatten the layer list into one document-sized texture using the blend
+  // program and the ping-pong targets. Returns the texture holding the result.
+  private composite(layers: { id: string; visible: boolean; opacity: number;
+                              blendMode: number; offsetX?: number; offsetY?: number }[]): WebGLTexture {
     const gl = this.gl;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.framebuffer);
+    gl.viewport(0, 0, this.width, this.height);
+    gl.bindVertexArray(this.quadVAO);
+    gl.disable(gl.BLEND); // all compositing done in-shader; never GL-blend here
+
+    // Start with target 0 cleared to fully transparent (the initial backdrop).
+    let read = 0, write = 1;
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0,
+      gl.TEXTURE_2D, this.compositeTex[read], 0);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+
+    gl.useProgram(this.blendProgram);
+    gl.uniform2f(gl.getUniformLocation(this.blendProgram, 'u_docSize'), this.width, this.height);
+    gl.uniform1i(gl.getUniformLocation(this.blendProgram, 'u_backdrop'), 0);
+    gl.uniform1i(gl.getUniformLocation(this.blendProgram, 'u_layer'), 1);
+    const uOpacity = gl.getUniformLocation(this.blendProgram, 'u_opacity');
+    const uBlend = gl.getUniformLocation(this.blendProgram, 'u_blend');
+    const uOffset = gl.getUniformLocation(this.blendProgram, 'u_layerOffset');
+
+    for (const layer of layers) {
+      if (!layer.visible) continue;
+      const tex = this.layerTextures.get(layer.id);
+      if (!tex) continue;
+      // Render backdrop(read) + layer -> write.
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0,
+        gl.TEXTURE_2D, this.compositeTex[write], 0);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.compositeTex[read]);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.uniform1f(uOpacity, layer.opacity);
+      gl.uniform1i(uBlend, layer.blendMode | 0);
+      gl.uniform2f(uOffset, layer.offsetX ?? 0, layer.offsetY ?? 0);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      read ^= 1; write ^= 1;
+    }
+
+    gl.bindVertexArray(null);
+    return this.compositeTex[read];
+  }
+
+  getPixels(): Uint8Array {
+    // Reads the on-screen framebuffer (with view transform). Kept for callers
+    // that want the presented image; export uses the CPU compositor instead.
+    const gl = this.gl;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     const pixels = new Uint8Array(this.width * this.height * 4);
     gl.readPixels(0, 0, this.width, this.height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
     return pixels;
@@ -216,9 +336,11 @@ export class Renderer {
     const gl = this.gl;
     gl.deleteProgram(this.program);
     gl.deleteProgram(this.checkerProgram);
+    gl.deleteProgram(this.blendProgram);
     gl.deleteVertexArray(this.quadVAO);
     gl.deleteFramebuffer(this.framebuffer);
-    gl.deleteTexture(this.compositeTexture);
+    gl.deleteTexture(this.compositeTex[0]);
+    gl.deleteTexture(this.compositeTex[1]);
     for (const tex of this.layerTextures.values()) {
       gl.deleteTexture(tex);
     }
@@ -250,9 +372,9 @@ export class Renderer {
     return vao;
   }
 
-  private createProgram(fragSrc: string = FRAG_SRC): WebGLProgram {
+  private createProgram(fragSrc: string = FRAG_SRC, vertSrc: string = VERT_SRC): WebGLProgram {
     const gl = this.gl;
-    const vs = this.compileShader(gl.VERTEX_SHADER, VERT_SRC);
+    const vs = this.compileShader(gl.VERTEX_SHADER, vertSrc);
     const fs = this.compileShader(gl.FRAGMENT_SHADER, fragSrc);
     const prog = gl.createProgram()!;
     gl.attachShader(prog, vs);

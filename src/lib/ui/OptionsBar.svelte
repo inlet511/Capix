@@ -15,6 +15,23 @@
   }
 </script>
 
+<!-- Shared selection combine-mode control (new / add / subtract). Rendered by
+     every selection tool so add/subtract work uniformly across them. -->
+{#snippet selectionModeControl()}
+  <div class="option">
+    <label>运算</label>
+    <div class="seg">
+      <button class="seg-btn" class:active={editor.selectionMode === 'new'}
+              title="新建选区" onclick={() => editor.selectionMode = 'new'}>新建</button>
+      <button class="seg-btn" class:active={editor.selectionMode === 'add'}
+              title="加选（Shift）" onclick={() => editor.selectionMode = 'add'}>加选</button>
+      <button class="seg-btn" class:active={editor.selectionMode === 'subtract'}
+              title="减选（Alt）" onclick={() => editor.selectionMode = 'subtract'}>减选</button>
+    </div>
+  </div>
+  <div class="divider"></div>
+{/snippet}
+
 <div class="options-bar">
   {#if editor.activeTool === 'brush' || editor.activeTool === 'eraser'}
     <NumberField label="直径" unit="px" min={1} max={500} slider bind:value={editor.brushSize} />
@@ -69,6 +86,7 @@
       <span class="hint">点击直接填满整个选区（无选区则填满整层）</span>
     {/if}
   {:else if editor.activeTool === 'marquee'}
+    {@render selectionModeControl()}
     <div class="option">
       <label for="marquee-shape">形状</label>
       <select id="marquee-shape" class="select" bind:value={editor.marqueeShape}>
@@ -87,11 +105,25 @@
             disabled={!editor.hasSelection}>取消选区</button>
     <button class="btn" onclick={() => editor.invertSelection()}>反选</button>
   {:else if editor.activeTool === 'wand'}
+    {@render selectionModeControl()}
     <NumberField label="容差" min={0} max={255} slider bind:value={editor.wandTolerance} />
     <div class="divider"></div>
     <span class="hint">点击选中相近颜色的连通区域</span>
   {:else if editor.activeTool === 'lasso'}
-    <span class="hint">拖拽画出自由选区</span>
+    {@render selectionModeControl()}
+    <div class="option">
+      <label for="lasso-mode">类型</label>
+      <select id="lasso-mode" class="select" bind:value={editor.lassoMode}>
+        <option value="free">自由套索</option>
+        <option value="polygon">几何套索</option>
+      </select>
+    </div>
+    <div class="divider"></div>
+    {#if editor.lassoMode === 'polygon'}
+      <span class="hint">连续点击落点，双击 / 回车 / 点击起点闭合，Esc 取消</span>
+    {:else}
+      <span class="hint">拖拽画出自由选区</span>
+    {/if}
   {:else if editor.activeTool === 'eyedropper'}
     <span class="hint">点击拾取图层像素颜色到前景色</span>
   {:else if editor.activeTool === 'zoom'}
@@ -155,7 +187,12 @@
       </select>
     </div>
     <div class="divider"></div>
-    <span class="hint">点击落点，拖动控制曲率；双击/回车完成，Esc 取消</span>
+    {#if editor.hasBezierPending}
+      <button class="btn btn-confirm" onclick={() => editor.confirmBezierFn?.()}>完成 (Enter)</button>
+      <button class="btn" onclick={() => editor.cancelBezierFn?.()}>取消 (Esc)</button>
+      <div class="divider"></div>
+    {/if}
+    <span class="hint">点击落点，拖动控制曲率；点第一个锚点可闭合；双击/回车完成，Esc 取消</span>
   {:else if editor.activeTool === 'text'}
     <div class="option">
       <label for="text-font">字体</label>
@@ -225,6 +262,25 @@
     font-size: 11px;
   }
   .font-select { width: 160px; }
+  /* Segmented control for the selection combine-mode (new / add / subtract). */
+  .seg {
+    display: inline-flex;
+    border: 1px solid var(--border);
+    border-radius: 3px;
+    overflow: hidden;
+  }
+  .seg-btn {
+    background: var(--bg-tertiary);
+    border: none;
+    border-left: 1px solid var(--border);
+    color: var(--text-primary);
+    padding: 3px 9px;
+    font-size: 11px;
+    cursor: pointer;
+  }
+  .seg-btn:first-child { border-left: none; }
+  .seg-btn:hover:not(.active) { background: var(--bg-hover, #3a3a3a); }
+  .seg-btn.active { background: var(--accent); color: var(--text-active); }
   .btn {
     background: var(--bg-tertiary);
     border: 1px solid var(--border);

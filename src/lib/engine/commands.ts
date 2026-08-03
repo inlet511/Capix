@@ -1,6 +1,7 @@
 import { editor } from '../stores/editor.svelte';
 import { bridge } from '../bridge';
 import { createLayer, createDocument } from './document';
+import { BLEND_MODES } from './blending';
 import { StrokeSession, hexToRgb } from './stroke';
 import { bucketFill, solidFill } from './fill';
 import { getPerfLog, clearPerfLog } from './perf';
@@ -8,7 +9,7 @@ import { shiftPixels, moveSelectedPixels } from './transform';
 import { rasterizeText, blitText } from './text';
 import { rasterizeShape, rasterizeBezier, type ShapeKind, type LineStyle } from './shapes';
 import * as adj from './adjustments';
-import { rasterizeRect, rasterizeEllipse, rasterizePolygon, magicWandSelect } from './selection';
+import { rasterizeRect, rasterizeEllipse, rasterizePolygon, magicWandSelect, type SelectionOp } from './selection';
 import { openImageAsLayer, openImageAsDocument, exportImage } from '../file-service';
 import { saveCapix, openCapix } from '../capix-service';
 
@@ -400,6 +401,16 @@ def({
 
 // ---- Selection -----------------------------------------------------------
 
+// Shared 'mode' param for selection commands: how the new selection combines
+// with the current one. Defaults to 'new' (replace) when omitted.
+const SELECT_MODE_PARAM: CommandParam = {
+  type: 'string', description: '与现有选区的运算：new 新建(默认) / add 加选 / subtract 减选 / intersect 交集',
+  enum: ['new', 'add', 'subtract', 'intersect'],
+};
+function selOp(mode: unknown): SelectionOp {
+  return (mode === 'add' || mode === 'subtract' || mode === 'intersect') ? mode : 'new';
+}
+
 def({
   name: 'select_rect',
   description: '创建一个矩形选区（文档坐标）。后续绘制/填充只作用于选区内。',
@@ -409,13 +420,14 @@ def({
     width: { type: 'number', description: '宽度 px', required: true },
     height: { type: 'number', description: '高度 px', required: true },
     feather: { type: 'number', description: '羽化半径 px，默认 0' },
+    mode: SELECT_MODE_PARAM,
   },
-  handler: ({ x, y, width, height, feather = 0 }) => {
+  handler: ({ x, y, width, height, feather = 0, mode }) => {
     const mask = rasterizeRect(
       editor.doc.width, editor.doc.height,
       x, y, x + width, y + height, feather,
     );
-    editor.setSelection(mask);
+    editor.applySelection(mask, selOp(mode));
     return { hasSelection: editor.hasSelection };
   },
 });
@@ -429,13 +441,14 @@ def({
     width: { type: 'number', description: '包围盒宽度 px', required: true },
     height: { type: 'number', description: '包围盒高度 px', required: true },
     feather: { type: 'number', description: '羽化半径 px，默认 0' },
+    mode: SELECT_MODE_PARAM,
   },
-  handler: ({ x, y, width, height, feather = 0 }) => {
+  handler: ({ x, y, width, height, feather = 0, mode }) => {
     const mask = rasterizeEllipse(
       editor.doc.width, editor.doc.height,
       x, y, x + width, y + height, feather,
     );
-    editor.setSelection(mask);
+    editor.applySelection(mask, selOp(mode));
     return { hasSelection: editor.hasSelection };
   },
 });
@@ -473,15 +486,16 @@ def({
   description: '套索：按给定点序列围出一个多边形选区（自动闭合首尾）。',
   params: {
     points: { type: 'object', description: '文档坐标点数组 [{x,y}, ...]，至少 3 个点', required: true },
+    mode: SELECT_MODE_PARAM,
   },
-  handler: ({ points }) => {
+  handler: ({ points, mode }) => {
     if (!Array.isArray(points) || points.length < 3)
       throw new Error('points 至少需要 3 个点');
     // Flatten [{x,y}, ...] to [x0,y0, x1,y1, ...] for rasterizePolygon.
     const flat: number[] = [];
     for (const p of points) { flat.push(p.x, p.y); }
     const mask = rasterizePolygon(editor.doc.width, editor.doc.height, flat);
-    editor.setSelection(mask);
+    editor.applySelection(mask, selOp(mode));
     return { hasSelection: editor.hasSelection };
   },
 });
@@ -494,14 +508,15 @@ def({
     y: { type: 'number', description: '起始点文档坐标 y', required: true },
     tolerance: { type: 'number', description: '颜色容差 0-255，默认 32' },
     contiguous: { type: 'boolean', description: '是否只选连通区域，默认 true；false 则选全图内颜色相近的所有像素' },
+    mode: SELECT_MODE_PARAM,
   },
-  handler: ({ x, y, tolerance = 32, contiguous = true }) => {
+  handler: ({ x, y, tolerance = 32, contiguous = true, mode }) => {
     const layer = requireActiveLayer();
     const mask = magicWandSelect(
       layer.pixels!.data, editor.doc.width, editor.doc.height,
       x, y, Math.max(0, Math.min(255, tolerance)), !!contiguous,
     );
-    editor.setSelection(mask);
+    editor.applySelection(mask, selOp(mode));
     return { hasSelection: editor.hasSelection };
   },
 });
@@ -596,23 +611,45 @@ def({
 
 def({
   name: 'set_layer_props',
-  description: '设置图层属性：可见性、不透明度、锁定、名称。',
+  description: '设置图层属性：可见性、不透明度、锁定、名称、混合模式。',
   params: {
     id: { type: 'string', description: '图层 id，默认激活图层' },
     visible: { type: 'boolean', description: '可见性' },
     opacity: { type: 'number', description: '不透明度 0-1' },
     locked: { type: 'boolean', description: '锁定' },
     name: { type: 'string', description: '名称' },
+    blendMode: { type: 'string', description: '混合模式',
+      enum: BLEND_MODES.map(m => m.mode) },
   },
-  handler: ({ id, visible, opacity, locked, name }) => {
+  handler: ({ id, visible, opacity, locked, name, blendMode }) => {
     const layer = editor.doc.layers.find(l => l.id === (id ?? editor.doc.activeLayerId));
     if (!layer) throw new Error('找不到图层');
     if (visible !== undefined) layer.visible = visible;
     if (opacity !== undefined) layer.opacity = Math.max(0, Math.min(1, opacity));
     if (locked !== undefined) layer.locked = locked;
     if (name !== undefined) layer.name = name;
+    if (blendMode !== undefined) {
+      if (!BLEND_MODES.some(m => m.mode === blendMode))
+        throw new Error(`未知混合模式: ${blendMode}`);
+      layer.blendMode = blendMode;
+      editor.dirty = true;
+      editor.notifyDocChanged();
+    }
     return { id: layer.id, visible: layer.visible, opacity: layer.opacity,
-             locked: layer.locked, name: layer.name };
+             locked: layer.locked, name: layer.name, blendMode: layer.blendMode };
+  },
+});
+
+def({
+  name: 'duplicate_layer',
+  description: '原地复制一个图层（副本置于原图层上方并设为激活）。保留不透明度/混合模式/图层样式。',
+  params: {
+    id: { type: 'string', description: '图层 id，默认激活图层' },
+  },
+  handler: ({ id }) => {
+    const newId = editor.duplicateLayer(id ?? editor.doc.activeLayerId);
+    if (!newId) throw new Error('找不到图层');
+    return { id: newId };
   },
 });
 
