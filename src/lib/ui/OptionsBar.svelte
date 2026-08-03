@@ -13,6 +13,14 @@
   function setSmoothing(v: number) {
     editor.brushSmoothing = v <= 0 ? 0 : S_MIN + (v / 100) * (S_MAX - S_MIN);
   }
+
+  // Free-transform numeric fields. State stores scale factors + radians; the UI
+  // shows percent + degrees. Each field writes back through updateTransform.
+  const tfScaleX = $derived(Math.round((editor.transformState?.scaleX ?? 1) * 100));
+  const tfScaleY = $derived(Math.round((editor.transformState?.scaleY ?? 1) * 100));
+  const tfAngle = $derived(Math.round((editor.transformState?.angle ?? 0) * 180 / Math.PI));
+  const tfX = $derived(Math.round(editor.transformState?.tx ?? 0));
+  const tfY = $derived(Math.round(editor.transformState?.ty ?? 0));
 </script>
 
 <!-- Shared selection combine-mode control (new / add / subtract). Rendered by
@@ -33,7 +41,25 @@
 {/snippet}
 
 <div class="options-bar">
-  {#if editor.activeTool === 'brush' || editor.activeTool === 'eraser'}
+  {#if editor.hasTransformPending}
+    <NumberField label="宽" unit="%" min={-1000} max={1000} width={52}
+      value={tfScaleX} onchange={(v) => editor.updateTransform({ scaleX: v / 100 })} />
+    <NumberField label="高" unit="%" min={-1000} max={1000} width={52}
+      value={tfScaleY} onchange={(v) => editor.updateTransform({ scaleY: v / 100 })} />
+    <div class="divider"></div>
+    <NumberField label="旋转" unit="°" min={-360} max={360} width={52}
+      value={tfAngle} onchange={(v) => editor.updateTransform({ angle: v * Math.PI / 180 })} />
+    <div class="divider"></div>
+    <NumberField label="X" unit="px" min={-10000} max={10000} width={56}
+      value={tfX} onchange={(v) => editor.updateTransform({ tx: v })} />
+    <NumberField label="Y" unit="px" min={-10000} max={10000} width={56}
+      value={tfY} onchange={(v) => editor.updateTransform({ ty: v })} />
+    <div class="divider"></div>
+    <button class="btn btn-confirm" onclick={() => editor.confirmTransformFn?.()}>完成 (Enter)</button>
+    <button class="btn" onclick={() => editor.cancelTransformFn?.()}>取消 (Esc)</button>
+    <div class="divider"></div>
+    <span class="hint">拖角缩放（Shift 等比）· 框外拖动旋转（Shift 15°）· 框内拖动移动 · 拖蓝色中心点改变旋转中心（双击复位）</span>
+  {:else if editor.activeTool === 'brush' || editor.activeTool === 'eraser'}
     <NumberField label="直径" unit="px" min={1} max={500} slider bind:value={editor.brushSize} />
     <div class="divider"></div>
     <NumberField label="硬度" unit="%" min={0} max={100} slider bind:value={editor.brushHardness} />
@@ -43,10 +69,8 @@
       onchange={setSmoothing} />
     <div class="divider"></div>
     <BrushHeadPicker />
-    {#if editor.activeTool === 'brush'}
-      <div class="divider"></div>
-      <BrushDynamicsPanel />
-    {/if}
+    <div class="divider"></div>
+    <BrushDynamicsPanel />
     <div class="divider"></div>
     <span class="hint">Shift点击画直线 · Ctrl+Shift点击拉曲线(拖手柄,回车确认)</span>
   {:else if editor.activeTool === 'pencil'}

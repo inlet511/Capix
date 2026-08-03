@@ -51,13 +51,18 @@ const COMPOSITE_VERT_SRC = `#version 300 es
 layout(location = 0) in vec2 a_pos;
 layout(location = 1) in vec2 a_uv;
 uniform vec2 u_docSize;
-uniform vec2 u_layerOffset;
+uniform mat3 u_layerMatrix; // INVERSE (dst→src) affine in doc pixels
 out vec2 v_uv;        // backdrop / target coord (0..1)
-out vec2 v_layerUv;   // layer sampling coord (offset-shifted)
+out vec2 v_layerUv;   // layer sampling coord (transformed)
 void main() {
   gl_Position = vec4(a_pos, 0.0, 1.0);
   v_uv = a_uv;
-  v_layerUv = a_uv - u_layerOffset / u_docSize;
+  // Map this destination doc pixel back through the inverse affine to find the
+  // source texel to sample. For a plain move this is a translation; for free
+  // transform it also carries scale/rotation.
+  vec2 docCoord = a_uv * u_docSize;
+  vec3 srcPx = u_layerMatrix * vec3(docCoord, 1.0);
+  v_layerUv = srcPx.xy / u_docSize;
 }`;
 
 // Offscreen blend shader: composite one layer over the accumulated backdrop.
@@ -126,6 +131,12 @@ void main() {
   fragColor = vec4(col, 1.0);
 }`;
 
+// Column-major mat3 for the inverse (dst→src) affine of a plain translation by
+// (offsetX, offsetY): a dst doc pixel maps back to src by subtracting the offset.
+function offsetToInvMat3(offsetX: number, offsetY: number): number[] {
+  return [1, 0, 0, 0, 1, 0, -offsetX, -offsetY, 1];
+}
+
 export class Renderer {
   private gl: WebGL2RenderingContext;
   private program: WebGLProgram;
@@ -175,17 +186,20 @@ export class Renderer {
     }
   }
 
-  updateLayerTexture(layerId: string, pixels: ImageData) {
+  // `linear` selects bilinear filtering — used by the free-transform float so a
+  // scaled/rotated preview is smooth; all other layers stay NEAREST (crisp).
+  updateLayerTexture(layerId: string, pixels: ImageData, linear = false) {
     const gl = this.gl;
     let tex = this.layerTextures.get(layerId);
     if (!tex) {
       tex = gl.createTexture()!;
       this.layerTextures.set(layerId, tex);
     }
+    const filter = linear ? gl.LINEAR : gl.NEAREST;
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
   }
@@ -220,7 +234,7 @@ export class Renderer {
   }
 
   render(layers: { id: string; visible: boolean; opacity: number; blendMode: number;
-                   offsetX?: number; offsetY?: number }[],
+                   offsetX?: number; offsetY?: number; matrix?: number[] }[],
          zoom: number, panX: number, panY: number,
          viewWidth: number, viewHeight: number) {
     const gl = this.gl;
@@ -278,7 +292,8 @@ export class Renderer {
   // Flatten the layer list into one document-sized texture using the blend
   // program and the ping-pong targets. Returns the texture holding the result.
   private composite(layers: { id: string; visible: boolean; opacity: number;
-                              blendMode: number; offsetX?: number; offsetY?: number }[]): WebGLTexture {
+                              blendMode: number; offsetX?: number; offsetY?: number;
+                              matrix?: number[] }[]): WebGLTexture {
     const gl = this.gl;
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.framebuffer);
     gl.viewport(0, 0, this.width, this.height);
@@ -298,7 +313,7 @@ export class Renderer {
     gl.uniform1i(gl.getUniformLocation(this.blendProgram, 'u_layer'), 1);
     const uOpacity = gl.getUniformLocation(this.blendProgram, 'u_opacity');
     const uBlend = gl.getUniformLocation(this.blendProgram, 'u_blend');
-    const uOffset = gl.getUniformLocation(this.blendProgram, 'u_layerOffset');
+    const uMatrix = gl.getUniformLocation(this.blendProgram, 'u_layerMatrix');
 
     for (const layer of layers) {
       if (!layer.visible) continue;
@@ -313,7 +328,9 @@ export class Renderer {
       gl.bindTexture(gl.TEXTURE_2D, tex);
       gl.uniform1f(uOpacity, layer.opacity);
       gl.uniform1i(uBlend, layer.blendMode | 0);
-      gl.uniform2f(uOffset, layer.offsetX ?? 0, layer.offsetY ?? 0);
+      // Inverse (dst→src) affine as a column-major mat3. A plain offset becomes
+      // the translation −offset (dst pixel maps back to src by subtracting it).
+      gl.uniformMatrix3fv(uMatrix, false, layer.matrix ?? offsetToInvMat3(layer.offsetX ?? 0, layer.offsetY ?? 0));
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
       read ^= 1; write ^= 1;
     }

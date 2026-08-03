@@ -41,6 +41,19 @@ Toolbar.svelte 的工具列表和 commands.ts 里 set_tool 的 enum 只是"声�
 
 相关：选区遮罩机制见 [[project-overview]]，填充/绘制都尊重 `editor.selectionData`。
 
+## 2026-08 自由变换（移动/缩放/旋转，可设中心点）
+
+类 PS 自由变换，对**选区内像素**或**整个图层**做连续仿射（移动/缩放/旋转），GPU 非破坏预览 + 确认时 CPU 烘焙。
+
+- **入口**：菜单「编辑>自由变换 Ctrl+T」+ keybindings `edit.freeTransform`。命令 `free_transform {scaleX?,scaleY?,angle(度)?,tx?,ty?,pivotX?,pivotY?}`（一步 begin+update+commit）。
+- **引擎**（`transform.ts`，纯函数可测）：`Affine`(2x3) + `composeTransform(params)=T(t)·T(piv)·R·S·T(-piv)`（绕 pivot 缩放旋转再平移）+ `invertAffine` + `resampleAffine(src,w,h,fwd)`（逐 dst 像素用逆矩阵映射回 src，**预乘 alpha 双线性**，越界透明，复用 `resamplePixels` 采样核）+ `transformMaskAffine`（选区蚂蚁线跟随）。
+- **渲染器仿射预览**（关键改动）：离屏合成顶点着色器 `COMPOSITE_VERT_SRC` 的 `u_layerOffset`(vec2) **升级为 `u_layerMatrix`(mat3 逆矩阵 dst→src)**。`render/composite` 的 list 项 `offsetX/offsetY` 仍兼容（move/text float 走 `offsetToInvMat3()` 转纯平移矩阵），新增可选 `matrix:number[9]`（列主序）。浮层纹理需 **LINEAR** 过滤（其余全 NEAREST）：`updateLayerTexture(id,px,linear?)` + `bridge.uploadLayer(id,px,linear?)` 加参数。
+- **Store 变换态**（仿 crop pending + adjustment 快照）：`transformState` $state（含 hasSelection/layerId/srcRect/tx/ty/scaleX/scaleY/angle/pivotX/pivotY）。`beginFreeTransform`（有选区→`liftSelection` 浮层+原层挖空；无选区→整层副本浮层+GPU 层置空白）上传 `__transform_float__`(LINEAR) + `beginPixelEdit` 快照。`updateTransform(partial)` 合并触发重渲染。`commitFreeTransform` = `resampleAffine` 浮层→`compositeStraightOver` 贴回（有选区）或直接替换（整层）+ `transformMaskAffine` 更新选区 + `commitPixelEdit`(dirtyHint 全图)。`cancelFreeTransform` 还原快照。`hasTransformPending` getter + `confirmTransformFn/cancelTransformFn` 钩子（App Enter/Esc 驱动，仿 crop）。
+- **Canvas 变换框**（overlay 命中测试 + pointer capture，仿 bezier）：`transformPoints()` 把 srcRect 四角过 fwd 矩阵→屏幕，画框+8 手柄+**蓝色 pivot 十字环**。`transformHitTest` 优先级 pivot>角>边>框内(move)>框外(rotate)。`handleTransformDrag`：move=屏幕 delta/zoom 改 tx/ty；rotate=pivot→指针夹角差（Shift 15°）；scale=把指针转回**未旋转 pivot 中心局部系**算比例（Shift 角手柄等比）；pivot=直接设 doc 坐标。rAF 里 `transformState` 存在时注入浮层项带 `invertAffineToMat3(fwd)`。双击 pivot 复位到框中心、双击框内提交。变换态是**模态**：pointerdown 最前分支，无视 activeTool。
+- **OptionsBar**：变换态显示 宽/高%、旋转°、X/Y 数字框（`updateTransform`）+ 完成/取消。
+- **只做移动/缩放/旋转**，不含斜切/透视/自由扭曲。
+- **验证**：affine 数学 node 脚本（identity/translate/scale-about-pivot/rotate90/inverse-roundtrip 全过）+ HTTP `free_transform` 端到端（100×100 红方 scale0.5+rot45→对角≈70 的菱形、居中 pivot 不动，导出 PNG 像素比对确认）。
+
 ## 2026-07 大批扩展（问题.md 10 项需求，全部完成）
 
 **结构性变更公共尾巴**：`editor.rebuildAfterStructuralChange(oldLayerIds)` = `bridge.resize` → 移除不再存在的旧纹理 → 重传所有图层 → `resetView` + 置脏。`cropDocument`/画布大小/图像大小/整体旋转/`replaceDocument` 全走它。改文档尺寸类操作一律不进撤销栈（同 crop）。

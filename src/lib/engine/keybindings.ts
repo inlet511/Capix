@@ -55,6 +55,8 @@ export const ACTIONS: KeyAction[] = [
     run: () => editor.invertSelection() },
   { id: 'edit.fillForeground', label: '填充前景色', category: '编辑', defaultKey: 'alt+delete',
     run: () => editor.fillForeground() },
+  { id: 'edit.freeTransform', label: '自由变换', category: '编辑', defaultKey: 'ctrl+t',
+    run: () => editor.beginFreeTransform() },
   { id: 'view.console', label: '命令控制台', category: '视图', defaultKey: '`',
     run: () => editor.toggleConsole() },
 ];

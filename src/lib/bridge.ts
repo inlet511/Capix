@@ -18,9 +18,10 @@ class Bridge {
     return this.renderer !== null;
   }
 
-  // Re-upload a full layer texture (after a scripted edit).
-  uploadLayer(layerId: string, pixels: ImageData) {
-    this.renderer?.updateLayerTexture(layerId, pixels);
+  // Re-upload a full layer texture (after a scripted edit). `linear` selects
+  // bilinear filtering — used by the free-transform float for a smooth preview.
+  uploadLayer(layerId: string, pixels: ImageData, linear = false) {
+    this.renderer?.updateLayerTexture(layerId, pixels, linear);
   }
 
   // Re-upload only a sub-region of a layer texture (used by undo/redo to push

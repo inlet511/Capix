@@ -4,7 +4,7 @@
   import { Renderer } from '../canvas/renderer';
   import { StrokeSession, hexToRgb, bucketFill, solidFill, blendModeToInt, type StrokeOptions } from '../engine';
   import { rasterizeShape, rasterizeBezier, type ShapeStyle } from '../engine/shapes';
-  import { shiftPixels, liftSelection, pasteFloat } from '../engine/transform';
+  import { shiftPixels, liftSelection, pasteFloat, invertAffine, type Affine } from '../engine/transform';
   import { rasterizeText, blitText } from '../engine/text';
   import {
     rasterizeRect, rasterizeEllipse, rasterizePolygon, magicWandSelect, boundarySegments,
@@ -160,9 +160,92 @@
   let moving:
     | { startX: number; startY: number; layerId: string; hasSelection: boolean }
     | null = null;
+
+  // Free-transform drag gesture. `mode` names what the pointer grabbed:
+  //   scale-<corner|edge> | rotate | move | pivot. `start` snapshots the
+  //   transform params + pointer at grab so deltas are computed from a fixed base.
+  let tfDrag: {
+    mode: string;
+    startSx: number; startSy: number;         // pointer at grab (screen px)
+    startParams: { tx: number; ty: number; scaleX: number; scaleY: number; angle: number; pivotX: number; pivotY: number };
+  } | null = null;
+  // Screen-space hit radius for transform handles/pivot.
+  const TF_HIT_PX = 9;
   let float: ImageData | null = null;
   let lifted = false;
   const FLOAT_ID = '__move_float__';
+  const TRANSFORM_FLOAT_ID = '__transform_float__';
+
+  // Convert a forward affine (src→dst) into its inverse as a column-major mat3
+  // (what the composite vertex shader expects: dst doc pixel → src doc pixel).
+  function invertAffineToMat3(fwd: Affine): number[] {
+    const m = invertAffine(fwd);
+    // column-major: [a, b, 0, c, d, 0, e, f, 1]
+    return [m.a, m.b, 0, m.c, m.d, 0, m.e, m.f, 1];
+  }
+
+  // Apply a forward affine to a doc-space point.
+  function applyAffine(m: Affine, x: number, y: number): { x: number; y: number } {
+    return { x: m.a * x + m.c * y + m.e, y: m.b * x + m.d * y + m.f };
+  }
+
+  // The transform box's 8 control points + pivot in SCREEN space, derived from
+  // the current transformState (srcRect corners pushed through the affine). The
+  // box follows scale/rotation/translation so handles sit on the live preview.
+  type TfPoints = {
+    corners: { x: number; y: number }[];   // 4, order: TL, TR, BR, BL
+    edges: { x: number; y: number }[];      // 4, order: T, R, B, L (midpoints)
+    pivot: { x: number; y: number };
+    center: { x: number; y: number };
+  } | null;
+  function transformPoints(vw: number, vh: number): TfPoints {
+    const s = editor.transformState;
+    if (!s) return null;
+    const fwd = editor.transformMatrix();
+    if (!fwd) return null;
+    const r = s.srcRect;
+    const docCorners = [
+      { x: r.x, y: r.y }, { x: r.x + r.w, y: r.y },
+      { x: r.x + r.w, y: r.y + r.h }, { x: r.x, y: r.y + r.h },
+    ].map(p => applyAffine(fwd, p.x, p.y));
+    const corners = docCorners.map(p => docToScreen(p.x, p.y, vw, vh));
+    const mid = (a: { x: number; y: number }, b: { x: number; y: number }) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
+    const edges = [
+      mid(corners[0], corners[1]), mid(corners[1], corners[2]),
+      mid(corners[2], corners[3]), mid(corners[3], corners[0]),
+    ];
+    const pivot = docToScreen(s.pivotX, s.pivotY, vw, vh);
+    const center = mid(corners[0], corners[2]);
+    return { corners, edges, pivot, center };
+  }
+
+  // Hit-test the transform handles/pivot at screen (sx,sy). Returns the drag
+  // mode or null. Priority: pivot > corners > edges > inside(move) > outside(rotate).
+  function transformHitTest(sx: number, sy: number): string | null {
+    const pts = transformPoints(editor.viewportW, editor.viewportH);
+    if (!pts) return null;
+    if (Math.hypot(sx - pts.pivot.x, sy - pts.pivot.y) <= TF_HIT_PX) return 'pivot';
+    const cornerNames = ['scale-tl', 'scale-tr', 'scale-br', 'scale-bl'];
+    for (let i = 0; i < 4; i++) {
+      if (Math.hypot(sx - pts.corners[i].x, sy - pts.corners[i].y) <= TF_HIT_PX) return cornerNames[i];
+    }
+    const edgeNames = ['scale-t', 'scale-r', 'scale-b', 'scale-l'];
+    for (let i = 0; i < 4; i++) {
+      if (Math.hypot(sx - pts.edges[i].x, sy - pts.edges[i].y) <= TF_HIT_PX) return edgeNames[i];
+    }
+    // Inside the (possibly rotated) quad → move; otherwise rotate.
+    return pointInQuad(sx, sy, pts.corners) ? 'move' : 'rotate';
+  }
+
+  // Even-odd point-in-polygon for the 4-corner (possibly rotated) box.
+  function pointInQuad(px: number, py: number, q: { x: number; y: number }[]): boolean {
+    let inside = false;
+    for (let i = 0, j = q.length - 1; i < q.length; j = i++) {
+      const xi = q[i].x, yi = q[i].y, xj = q[j].x, yj = q[j].y;
+      if (((yi > py) !== (yj > py)) && (px < (xj - xi) * (py - yi) / (yj - yi) + xi)) inside = !inside;
+    }
+    return inside;
+  }
 
   // Cached selection boundary (doc-space segments) + the version it was built
   // from, so we only re-extract when the selection actually changes.
@@ -204,6 +287,8 @@
     editor.cancelPolyLassoFn  = cancelPolyLasso;
     editor.confirmCurveFn = confirmCurve;
     editor.cancelCurveFn  = cancelCurve;
+    editor.confirmTransformFn = () => editor.commitFreeTransform();
+    editor.cancelTransformFn  = () => editor.cancelFreeTransform();
     editor.beginTextFn = (x, y, w, h) => {
       textEntry = { docX: x, docY: y, docW: w || 200, docH: h || 60, boxed: !!(w && h), value: '' };
       editor.activeTool = 'text';
@@ -235,7 +320,7 @@
     if (rect.height !== editor.viewportH) editor.viewportH = rect.height;
     const activeId = editor.doc.activeLayerId;
     const layerFollows = (id: string) => !float && pendingFloats.length === 0 && id === activeId;
-    const list: { id: string; visible: boolean; opacity: number; blendMode: number; offsetX: number; offsetY: number }[] = [];
+    const list: { id: string; visible: boolean; opacity: number; blendMode: number; offsetX?: number; offsetY?: number; matrix?: number[] }[] = [];
     for (const l of editor.doc.layers) {
       const ox = layerFollows(l.id) ? editor.moveOffsetX : 0;
       const oy = layerFollows(l.id) ? editor.moveOffsetY : 0;
@@ -249,7 +334,18 @@
         list.push({ id: editor.fxAboveId(l.id), visible: l.visible, opacity: l.opacity, blendMode: 0, offsetX: ox, offsetY: oy });
       }
     }
-    if (float) {
+    if (editor.transformState) {
+      // Free transform: inject the float above the active layer, previewed via
+      // the INVERSE affine (dst→src) as a column-major mat3 for the shader.
+      const idx = list.findIndex(l => l.id === activeId);
+      const fwd = editor.transformMatrix();
+      if (fwd) {
+        const m = invertAffineToMat3(fwd);
+        list.splice(idx + 1, 0, {
+          id: TRANSFORM_FLOAT_ID, visible: true, opacity: 1, blendMode: 0, matrix: m,
+        });
+      }
+    } else if (float) {
       const idx = list.findIndex(l => l.id === activeId);
       list.splice(idx + 1, 0, {
         id: FLOAT_ID, visible: true, opacity: 1, blendMode: 0,
@@ -548,6 +644,37 @@
       ctx.strokeStyle = '#ffffff';
       ctx.lineWidth = 1;
       ctx.strokeRect(x + 0.5, y + 0.5, w, h);
+    }
+
+    // Free-transform box: outline + 8 scale handles + draggable pivot.
+    const tf = transformPoints(vw, vh);
+    if (tf) {
+      ctx.save();
+      // Box outline (black halo + white line).
+      const drawBox = () => {
+        ctx.beginPath();
+        ctx.moveTo(tf.corners[0].x, tf.corners[0].y);
+        for (let i = 1; i < 4; i++) ctx.lineTo(tf.corners[i].x, tf.corners[i].y);
+        ctx.closePath();
+      };
+      ctx.lineWidth = 3; ctx.strokeStyle = 'rgba(0,0,0,0.5)'; drawBox(); ctx.stroke();
+      ctx.lineWidth = 1; ctx.strokeStyle = '#ffffff'; drawBox(); ctx.stroke();
+      // Handles: small white squares with a dark border.
+      const handle = (p: { x: number; y: number }) => {
+        ctx.beginPath(); ctx.rect(p.x - 4, p.y - 4, 8, 8);
+        ctx.fillStyle = '#ffffff'; ctx.fill();
+        ctx.lineWidth = 1; ctx.strokeStyle = '#333'; ctx.stroke();
+      };
+      for (const c of tf.corners) handle(c);
+      for (const e2 of tf.edges) handle(e2);
+      // Pivot: a crosshair ring (the settable rotation/scale center).
+      ctx.beginPath(); ctx.arc(tf.pivot.x, tf.pivot.y, 6, 0, Math.PI * 2);
+      ctx.lineWidth = 2; ctx.strokeStyle = '#388bfd'; ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(tf.pivot.x - 8, tf.pivot.y); ctx.lineTo(tf.pivot.x + 8, tf.pivot.y);
+      ctx.moveTo(tf.pivot.x, tf.pivot.y - 8); ctx.lineTo(tf.pivot.x, tf.pivot.y + 8);
+      ctx.lineWidth = 1; ctx.strokeStyle = '#388bfd'; ctx.stroke();
+      ctx.restore();
     }
 
     // Brush/pencil shape preview following the cursor (需求4). Draws the head
@@ -915,9 +1042,12 @@
   // three paint with identical dynamics.
   function currentStrokeOptions(): StrokeOptions {
     const pencil = editor.activeTool === 'pencil';
-    // Jitter is a brush-only feature; pencil/eraser ignore the dynamics so their
-    // classic behavior is unchanged.
-    const brush = editor.activeTool === 'brush';
+    // Dynamics (笔触: spacing + jitter/scatter) apply to both the brush and the
+    // eraser so the eraser can use the same textured strokes; the pencil keeps
+    // its classic hard behavior. Color jitter is a no-op while erasing (the
+    // erase composite ignores dab color), but is passed through so a saved 笔触
+    // preset behaves identically on either tool.
+    const dynamics = editor.activeTool === 'brush' || editor.activeTool === 'eraser';
     return {
       size: editor.brushSize,
       hardness: pencil ? 100 : editor.brushHardness,
@@ -929,14 +1059,14 @@
       pencil,
       opacity: editor.foregroundAlpha,
       stamp: pencil ? null : editor.activeBrushStamp,
-      positionJitter: brush ? editor.brushPositionJitter : 0,
-      sizeJitter: brush ? editor.brushSizeJitter : 0,
-      sizePositionLink: brush ? editor.brushSizePositionLink : 0,
-      angleJitter: brush ? editor.brushAngleJitter : 0,
-      hueJitter: brush ? editor.brushHueJitter : 0,
-      saturationJitter: brush ? editor.brushSaturationJitter : 0,
-      brightnessJitter: brush ? editor.brushBrightnessJitter : 0,
-      opacityJitter: brush ? editor.brushOpacityJitter : 0,
+      positionJitter: dynamics ? editor.brushPositionJitter : 0,
+      sizeJitter: dynamics ? editor.brushSizeJitter : 0,
+      sizePositionLink: dynamics ? editor.brushSizePositionLink : 0,
+      angleJitter: dynamics ? editor.brushAngleJitter : 0,
+      hueJitter: dynamics ? editor.brushHueJitter : 0,
+      saturationJitter: dynamics ? editor.brushSaturationJitter : 0,
+      brightnessJitter: dynamics ? editor.brushBrightnessJitter : 0,
+      opacityJitter: dynamics ? editor.brushOpacityJitter : 0,
     };
   }
 
@@ -1093,6 +1223,69 @@
 
   function cancelPolyLasso() { polyLasso = null; polyNearStart = false; }
 
+  // Drive a free-transform drag. Translates screen deltas into affine param
+  // updates depending on which handle was grabbed. Scale is computed in the
+  // box's own (unrotated, pivot-centered) frame so it feels intuitive at any
+  // rotation. Shift constrains: uniform scale on corners, angle to 15° steps.
+  function handleTransformDrag(sx: number, sy: number, shift: boolean) {
+    const s = editor.transformState!;
+    const base = tfDrag!.startParams;
+    const zoom = editor.zoom;
+    const dxs = sx - tfDrag!.startSx;   // screen delta
+    const dys = sy - tfDrag!.startSy;
+
+    if (tfDrag!.mode === 'move') {
+      // Screen delta → doc delta (undo zoom).
+      editor.updateTransform({ tx: base.tx + dxs / zoom, ty: base.ty + dys / zoom });
+      return;
+    }
+    if (tfDrag!.mode === 'pivot') {
+      // Move the pivot in doc space (independent of tx/ty).
+      const p = screenToDoc(sx, sy);
+      editor.updateTransform({ pivotX: p.x, pivotY: p.y });
+      return;
+    }
+    if (tfDrag!.mode === 'rotate') {
+      // Angle from pivot to pointer, minus angle at grab.
+      const pivotScr = docToScreen(base.pivotX, base.pivotY, editor.viewportW, editor.viewportH);
+      const a0 = Math.atan2(tfDrag!.startSy - pivotScr.y, tfDrag!.startSx - pivotScr.x);
+      const a1 = Math.atan2(sy - pivotScr.y, sx - pivotScr.x);
+      let angle = base.angle + (a1 - a0);
+      if (shift) angle = Math.round(angle / (Math.PI / 12)) * (Math.PI / 12); // 15° steps
+      editor.updateTransform({ angle });
+      return;
+    }
+
+    // Scale handles. Work in the box's local frame: undo rotation so the drag
+    // maps to axis-aligned scale about the pivot.
+    const cos = Math.cos(base.angle), sin = Math.sin(base.angle);
+    // Pointer position now and at grab, in doc space, relative to the pivot,
+    // rotated back into the unrotated box frame.
+    const toLocal = (px: number, py: number) => {
+      const d = screenToDoc(px, py);
+      const rx = d.x - base.pivotX, ry = d.y - base.pivotY;
+      return { x: rx * cos + ry * sin, y: -rx * sin + ry * cos };
+    };
+    const now = toLocal(sx, sy);
+    const start = toLocal(tfDrag!.startSx, tfDrag!.startSy);
+    const m = tfDrag!.mode;
+    let scaleX = base.scaleX, scaleY = base.scaleY;
+    const horiz = m === 'scale-l' || m === 'scale-r' || m === 'scale-tl' || m === 'scale-tr' || m === 'scale-bl' || m === 'scale-br';
+    const vert  = m === 'scale-t' || m === 'scale-b' || m === 'scale-tl' || m === 'scale-tr' || m === 'scale-bl' || m === 'scale-br';
+    // Ratio of current to grab-time local distance from the pivot = scale factor.
+    // Guard against divide-by-zero when the grab started on the pivot axis.
+    if (horiz && Math.abs(start.x) > 1e-3) scaleX = base.scaleX * (now.x / start.x);
+    if (vert && Math.abs(start.y) > 1e-3) scaleY = base.scaleY * (now.y / start.y);
+    // Shift = uniform scale on corner handles.
+    const corner = m === 'scale-tl' || m === 'scale-tr' || m === 'scale-bl' || m === 'scale-br';
+    if (shift && corner) {
+      const k = Math.max(Math.abs(scaleX), Math.abs(scaleY));
+      scaleX = Math.sign(scaleX || 1) * k;
+      scaleY = Math.sign(scaleY || 1) * k;
+    }
+    editor.updateTransform({ scaleX, scaleY });
+  }
+
   function handlePointerDown(e: PointerEvent) {
     const rect = containerEl.getBoundingClientRect();
     const sx = e.clientX - rect.left;
@@ -1102,6 +1295,21 @@
     if (e.button === 1) {
       isPanning = true;
       canvasEl.setPointerCapture(e.pointerId);
+      return;
+    }
+
+    // Free transform is a modal state: it captures the pointer regardless of the
+    // active tool. Grab a handle/pivot, or move/rotate the box.
+    if (e.button === 0 && editor.transformState) {
+      const mode = transformHitTest(sx, sy);
+      if (mode) {
+        const s = editor.transformState;
+        canvasEl.setPointerCapture(e.pointerId);
+        tfDrag = {
+          mode, startSx: sx, startSy: sy,
+          startParams: { tx: s.tx, ty: s.ty, scaleX: s.scaleX, scaleY: s.scaleY, angle: s.angle, pivotX: s.pivotX, pivotY: s.pivotY },
+        };
+      }
       return;
     }
 
@@ -1345,6 +1553,12 @@
     // draws the ring for paint tools).
     cursorDoc = screenToDoc(sx, sy);
 
+    // Free transform: drive the active drag gesture.
+    if (tfDrag && editor.transformState) {
+      handleTransformDrag(sx, sy, e.shiftKey);
+      return;
+    }
+
     // Polygonal lasso: flag when the cursor is close enough to the first vertex
     // that a click would close the path (cursor hint + overlay ring highlight).
     if (polyLasso && polyLasso.length >= 4) {
@@ -1500,6 +1714,13 @@
 
     if (isPanning) { isPanning = false; }
 
+    if (tfDrag) {
+      // End the transform drag; the box stays pending (commit on Enter/button).
+      tfDrag = null;
+      canvasEl.releasePointerCapture(e.pointerId);
+      return;
+    }
+
     if (moving) {
       const layer = editor.doc.layers.find(l => l.id === moving!.layerId);
       const dx = editor.moveOffsetX;
@@ -1644,7 +1865,22 @@
           onpointerdown={handlePointerDown}
           onpointermove={handlePointerMove}
           onpointerup={handlePointerUp}
-          ondblclick={() => {
+          ondblclick={(e) => {
+            if (editor.transformState) {
+              const r = containerEl.getBoundingClientRect();
+              const sx = e.clientX - r.left, sy = e.clientY - r.top;
+              const tf = transformPoints(editor.viewportW, editor.viewportH);
+              // Double-click the pivot resets it to the box center; elsewhere commits.
+              if (tf && Math.hypot(sx - tf.pivot.x, sy - tf.pivot.y) <= TF_HIT_PX) {
+                const s = editor.transformState;
+                const c = screenToDoc(tf.center.x, tf.center.y);
+                editor.updateTransform({ pivotX: c.x, pivotY: c.y });
+                void s;
+              } else {
+                editor.commitFreeTransform();
+              }
+              return;
+            }
             if (editor.activeTool === 'curve') confirmBezier();
             else if (editor.activeTool === 'lasso' && editor.lassoMode === 'polygon') confirmPolyLasso();
           }}

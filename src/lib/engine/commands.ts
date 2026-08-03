@@ -753,6 +753,32 @@ def({
 });
 
 def({
+  name: 'free_transform',
+  description: '对激活图层（有选区则只对选区内像素）做自由变换：缩放/旋转/移动，可指定中心点。一步完成并烘焙，可撤销。',
+  params: {
+    scaleX: { type: 'number', description: '水平缩放倍数（1=不变）', required: false },
+    scaleY: { type: 'number', description: '垂直缩放倍数（1=不变）', required: false },
+    angle: { type: 'number', description: '旋转角度（度，顺时针）', required: false },
+    tx: { type: 'number', description: '水平平移 px', required: false },
+    ty: { type: 'number', description: '垂直平移 px', required: false },
+    pivotX: { type: 'number', description: '旋转/缩放中心 x（默认内容中心）', required: false },
+    pivotY: { type: 'number', description: '旋转/缩放中心 y（默认内容中心）', required: false },
+  },
+  handler: (args) => {
+    const p: Record<string, number> = {};
+    if (args.scaleX !== undefined) p.scaleX = args.scaleX;
+    if (args.scaleY !== undefined) p.scaleY = args.scaleY;
+    if (args.angle !== undefined) p.angle = args.angle * Math.PI / 180;
+    if (args.tx !== undefined) p.tx = args.tx;
+    if (args.ty !== undefined) p.ty = args.ty;
+    if (args.pivotX !== undefined) p.pivotX = args.pivotX;
+    if (args.pivotY !== undefined) p.pivotY = args.pivotY;
+    const ok = editor.applyFreeTransform(p);
+    return { ok };
+  },
+});
+
+def({
   name: 'crop',
   description: '将整个文档裁剪到给定矩形（文档坐标）。所有图层随之裁剪，文档尺寸变为矩形大小。此操作不可撤销，会清除当前选区。',
   params: {

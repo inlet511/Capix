@@ -414,6 +414,150 @@ export function transformSelectedPixels(
   pixels.data.set(out);
 }
 
+// ---- Free transform (需求: 移动/缩放/旋转，可设中心点) ------------------
+//
+// A continuous 2D affine transform of a layer (or its lifted selection),
+// previewed non-destructively on the GPU and baked here on commit. Same "layer
+// buffer == document size" invariant as the rest of this file: input and output
+// are both document-sized buffers; content transformed off-canvas is clipped.
+
+// 2x3 affine matrix mapping a source point to a destination point:
+//   dstX = a*srcX + c*srcY + e
+//   dstY = b*srcX + d*srcY + f
+export interface Affine { a: number; b: number; c: number; d: number; e: number; f: number }
+
+// Parameters of an interactive free transform (all in document space).
+export interface TransformParams {
+  tx: number; ty: number;           // translation (doc px)
+  scaleX: number; scaleY: number;   // scale about the pivot
+  angle: number;                    // rotation about the pivot (radians)
+  pivotX: number; pivotY: number;   // pivot (rotation/scale center), doc space
+}
+
+// Multiply two affines: returns m1 ∘ m2 (apply m2 first, then m1).
+function mul(m1: Affine, m2: Affine): Affine {
+  return {
+    a: m1.a * m2.a + m1.c * m2.b,
+    b: m1.b * m2.a + m1.d * m2.b,
+    c: m1.a * m2.c + m1.c * m2.d,
+    d: m1.b * m2.c + m1.d * m2.d,
+    e: m1.a * m2.e + m1.c * m2.f + m1.e,
+    f: m1.b * m2.e + m1.d * m2.f + m1.f,
+  };
+}
+
+// Compose the forward matrix (src → dst) for the given params:
+//   M = T(tx,ty) · T(pivot) · R(angle) · S(scaleX,scaleY) · T(-pivot)
+// i.e. scale+rotate about the pivot, then translate.
+export function composeTransform(p: TransformParams): Affine {
+  const cos = Math.cos(p.angle), sin = Math.sin(p.angle);
+  // Rotate·Scale (about origin).
+  const rs: Affine = {
+    a: cos * p.scaleX, b: sin * p.scaleX,
+    c: -sin * p.scaleY, d: cos * p.scaleY,
+    e: 0, f: 0,
+  };
+  const toPivot: Affine = { a: 1, b: 0, c: 0, d: 1, e: p.pivotX, f: p.pivotY };
+  const fromPivot: Affine = { a: 1, b: 0, c: 0, d: 1, e: -p.pivotX, f: -p.pivotY };
+  const translate: Affine = { a: 1, b: 0, c: 0, d: 1, e: p.tx, f: p.ty };
+  return mul(translate, mul(toPivot, mul(rs, fromPivot)));
+}
+
+// Invert a 2x3 affine (dst → src). Returns identity if singular (degenerate
+// scale) so a zero-scale transform doesn't blow up.
+export function invertAffine(m: Affine): Affine {
+  const det = m.a * m.d - m.b * m.c;
+  if (Math.abs(det) < 1e-12) return { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
+  const inv = 1 / det;
+  const a = m.d * inv, b = -m.b * inv, c = -m.c * inv, d = m.a * inv;
+  return { a, b, c, d, e: -(a * m.e + c * m.f), f: -(b * m.e + d * m.f) };
+}
+
+// Resample a document-sized buffer through a forward affine `fwd` (src → dst).
+// For each destination pixel we map back via the inverse and sample the source
+// with PREMULTIPLIED-alpha bilinear filtering (same as resamplePixels, so
+// transparent edges don't fringe dark). Out-of-bounds samples are transparent.
+// Returns a new document-sized ImageData; the source is not mutated.
+export function resampleAffine(
+  pixels: ImageData, w: number, h: number, fwd: Affine,
+): ImageData {
+  const inv = invertAffine(fwd);
+  const out = new ImageData(w, h);
+  const src = pixels.data;
+  const dst = out.data;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      // Map dst pixel center back to source space.
+      const dcx = x + 0.5, dcy = y + 0.5;
+      const fx = inv.a * dcx + inv.c * dcy + inv.e - 0.5;
+      const fy = inv.b * dcx + inv.d * dcy + inv.f - 0.5;
+      let x0 = Math.floor(fx), y0 = Math.floor(fy);
+      const wx = fx - x0, wy = fy - y0;
+      const x1 = x0 + 1, y1 = y0 + 1;
+      const d = (y * w + x) * 4;
+      // Fully outside (with a 1px border for the interpolation) → transparent.
+      if (x1 < 0 || y1 < 0 || x0 > w - 1 || y0 > h - 1) {
+        dst[d] = dst[d + 1] = dst[d + 2] = dst[d + 3] = 0;
+        continue;
+      }
+      // Clamp sample coords; out-of-range corners contribute 0 alpha via clamp
+      // to an edge pixel — acceptable since the affine border is 1px AA.
+      const cx0 = x0 < 0 ? 0 : x0 > w - 1 ? w - 1 : x0;
+      const cx1 = x1 < 0 ? 0 : x1 > w - 1 ? w - 1 : x1;
+      const cy0 = y0 < 0 ? 0 : y0 > h - 1 ? h - 1 : y0;
+      const cy1 = y1 < 0 ? 0 : y1 > h - 1 ? h - 1 : y1;
+      const p00 = (cy0 * w + cx0) * 4, p01 = (cy0 * w + cx1) * 4;
+      const p10 = (cy1 * w + cx0) * 4, p11 = (cy1 * w + cx1) * 4;
+      // Zero the weight of corners that fell outside the real buffer so the
+      // edge fades to transparent instead of smearing the clamped edge pixel.
+      const in00 = x0 >= 0 && x0 <= w - 1 && y0 >= 0 && y0 <= h - 1 ? 1 : 0;
+      const in01 = x1 >= 0 && x1 <= w - 1 && y0 >= 0 && y0 <= h - 1 ? 1 : 0;
+      const in10 = x0 >= 0 && x0 <= w - 1 && y1 >= 0 && y1 <= h - 1 ? 1 : 0;
+      const in11 = x1 >= 0 && x1 <= w - 1 && y1 >= 0 && y1 <= h - 1 ? 1 : 0;
+      const w00 = (1 - wx) * (1 - wy) * in00, w01 = wx * (1 - wy) * in01;
+      const w10 = (1 - wx) * wy * in10, w11 = wx * wy * in11;
+      const a00 = src[p00 + 3] / 255, a01 = src[p01 + 3] / 255;
+      const a10 = src[p10 + 3] / 255, a11 = src[p11 + 3] / 255;
+      const outA = a00 * w00 + a01 * w01 + a10 * w10 + a11 * w11;
+      if (outA <= 0) { dst[d] = dst[d + 1] = dst[d + 2] = dst[d + 3] = 0; continue; }
+      for (let c = 0; c < 3; c++) {
+        const pm =
+          src[p00 + c] * a00 * w00 + src[p01 + c] * a01 * w01 +
+          src[p10 + c] * a10 * w10 + src[p11 + c] * a11 * w11;
+        dst[d + c] = Math.round(pm / outA);
+      }
+      dst[d + 3] = Math.round(outA * 255);
+    }
+  }
+  return out;
+}
+
+// Resample a selection mask through the same forward affine, so the marching
+// ants follow the transformed pixels. Nearest-ish bilinear on coverage bytes.
+export function transformMaskAffine(
+  mask: Uint8Array, w: number, h: number, fwd: Affine,
+): Uint8Array {
+  const inv = invertAffine(fwd);
+  const out = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const dcx = x + 0.5, dcy = y + 0.5;
+      const fx = inv.a * dcx + inv.c * dcy + inv.e - 0.5;
+      const fy = inv.b * dcx + inv.d * dcy + inv.f - 0.5;
+      const x0 = Math.floor(fx), y0 = Math.floor(fy);
+      const wx = fx - x0, wy = fy - y0;
+      const x1 = x0 + 1, y1 = y0 + 1;
+      const s = (xx: number, yy: number) =>
+        xx < 0 || yy < 0 || xx > w - 1 || yy > h - 1 ? 0 : mask[yy * w + xx];
+      const v =
+        s(x0, y0) * (1 - wx) * (1 - wy) + s(x1, y0) * wx * (1 - wy) +
+        s(x0, y1) * (1 - wx) * wy + s(x1, y1) * wx * wy;
+      out[y * w + x] = Math.round(v);
+    }
+  }
+  return out;
+}
+
 // Transform a selection mask the same way as transformSelectedPixels, so the
 // marching ants follow the rotated/flipped selection. Returns a new mask.
 export function transformMask(

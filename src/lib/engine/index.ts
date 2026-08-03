@@ -11,8 +11,9 @@ export { bucketFill, solidFill } from './fill';
 export {
   shiftPixels, liftSelection, pasteFloat, moveSelectedPixels, cropPixels,
   resamplePixels, rotate90, rotate180, flipH, flipV, applyPixelTransform,
+  composeTransform, invertAffine, resampleAffine, transformMaskAffine,
 } from './transform';
-export type { PixelTransformOp } from './transform';
+export type { PixelTransformOp, Affine, TransformParams } from './transform';
 export { createDocumentFromLayer } from './document';
 export { rasterizeText, blitText } from './text';
 export type { TextOptions, RasterizedText } from './text';

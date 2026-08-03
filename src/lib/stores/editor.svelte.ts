@@ -11,6 +11,8 @@ import { untrack } from 'svelte';
 import {
   cropPixels, resamplePixels, applyPixelTransform,
   transformLayerCentered, transformSelectedPixels, transformMask,
+  liftSelection, composeTransform, resampleAffine, transformMaskAffine,
+  type TransformParams, type Affine,
 } from '../engine/transform';
 import { createDocumentFromLayer } from '../engine/document';
 import {
@@ -663,6 +665,19 @@ class EditorState {
   hasCurvePending = $state(false);
   confirmCurveFn: (() => void) | null = null;
   cancelCurveFn: (() => void) | null = null;
+
+  // Free transform (移动/缩放/旋转): while active, the active layer's pixels (or
+  // the lifted selection) live in `_transformFloat` and are previewed on the GPU
+  // via the affine built from `transformState`. App.svelte's Enter/Esc handler
+  // bakes/cancels via these callbacks (same pattern as crop/bezier).
+  transformState = $state<(TransformParams & {
+    hasSelection: boolean;   // true = a selection was lifted; false = whole layer
+    layerId: string;
+    srcRect: { x: number; y: number; w: number; h: number }; // bbox the box wraps
+  }) | null>(null);
+  confirmTransformFn: (() => void) | null = null;
+  cancelTransformFn: (() => void) | null = null;
+  get hasTransformPending(): boolean { return this.transformState !== null; }
   // Text-tool automation hooks — registered by Canvas.svelte on mount.
   beginTextFn: ((x: number, y: number, w: number, h: number) => void) | null = null;
   setTextValueFn: ((value: string) => void) | null = null;
@@ -1216,6 +1231,174 @@ class EditorState {
     this.clearSelection();
     this.rebuildAfterStructuralChange();
     return { width: this.doc.width, height: this.doc.height };
+  }
+
+  // ---- Free transform (移动/缩放/旋转，可设中心点) -----------------------
+  // The floating buffer being transformed (lifted selection or a copy of the
+  // whole layer) and the undo snapshot taken at begin. The GPU texture id is
+  // shared with Canvas.svelte (TRANSFORM_FLOAT_ID).
+  static readonly TRANSFORM_FLOAT_ID = '__transform_float__';
+  private _transformFloat: ImageData | null = null;
+  private _transformToken: PixelEditToken | null = null;
+  // The selection mask (if any) captured at begin, so commit can transform it too.
+  private _transformMask: Uint8Array | null = null;
+
+  // Enter free-transform on the active layer. With a selection, the selected
+  // pixels are lifted into a float (the layer keeps the complement); without
+  // one, the whole layer is floated and the layer body hidden during preview.
+  // Returns false if there's nothing to transform.
+  beginFreeTransform(): boolean {
+    if (this.transformState) return true; // already transforming
+    const layer = this.activeLayer;
+    if (!layer?.pixels || layer.locked) return false;
+    const w = this.doc.width, h = this.doc.height;
+    const mask = this.selectionData;
+
+    this._transformToken = this.beginPixelEdit(layer);
+    if (!this._transformToken) return false;
+
+    let srcRect: { x: number; y: number; w: number; h: number };
+    if (mask) {
+      // Lift the selection into a float; the layer keeps the complement.
+      this._transformFloat = liftSelection(layer.pixels, w, h, mask);
+      this._transformMask = new Uint8Array(mask); // snapshot for commit
+      const bbox = this.maskBBoxOf(mask, w, h) ?? { minX: 0, minY: 0, maxX: w - 1, maxY: h - 1 };
+      srcRect = { x: bbox.minX, y: bbox.minY, w: bbox.maxX - bbox.minX + 1, h: bbox.maxY - bbox.minY + 1 };
+      // The vacated layer shows the hole immediately.
+      bridge.uploadLayer(layer.id, layer.pixels);
+    } else {
+      // Whole-layer transform: float a copy, blank the layer body during preview.
+      this._transformFloat = new ImageData(
+        new Uint8ClampedArray(layer.pixels.data), w, h,
+      );
+      this._transformMask = null;
+      srcRect = { x: 0, y: 0, w, h };
+      // Blank the on-GPU layer so only the float (transformed) is visible.
+      const blank = new ImageData(w, h);
+      bridge.uploadLayer(layer.id, blank);
+    }
+
+    // Upload the float with LINEAR filtering for a smooth scaled/rotated preview.
+    bridge.uploadLayer(EditorState.TRANSFORM_FLOAT_ID, this._transformFloat, true);
+
+    this.transformState = {
+      hasSelection: !!mask,
+      layerId: layer.id,
+      srcRect,
+      tx: 0, ty: 0, scaleX: 1, scaleY: 1, angle: 0,
+      pivotX: srcRect.x + srcRect.w / 2,
+      pivotY: srcRect.y + srcRect.h / 2,
+    };
+    return true;
+  }
+
+  // Merge new affine params (from handle drags or the options-bar fields) and
+  // trigger a re-render (Canvas rAF reads transformState to build the matrix).
+  updateTransform(partial: Partial<TransformParams>) {
+    if (!this.transformState) return;
+    this.transformState = { ...this.transformState, ...partial };
+  }
+
+  // Scripted one-shot free transform (AI/HTTP path): begin, apply params, bake.
+  // pivot defaults to the content center. Returns whether it ran.
+  applyFreeTransform(params: Partial<TransformParams>): boolean {
+    if (!this.beginFreeTransform()) return false;
+    this.updateTransform(params);
+    this.commitFreeTransform();
+    return true;
+  }
+
+  // The forward affine (src→dst, doc space) of the current transform state.
+  transformMatrix(): Affine | null {
+    const s = this.transformState;
+    if (!s) return null;
+    return composeTransform(s);
+  }
+
+  // Bake the transform: CPU-resample the float through the affine, paste it onto
+  // the (vacated/blanked) layer, transform the selection mask to match, and push
+  // the edit onto the undo stack.
+  commitFreeTransform() {
+    const s = this.transformState;
+    const layer = this.doc.layers.find(l => l.id === s?.layerId);
+    if (!s || !layer?.pixels || !this._transformFloat) { this.cancelFreeTransform(); return; }
+    const w = this.doc.width, h = this.doc.height;
+    const fwd = composeTransform(s);
+
+    const resampled = resampleAffine(this._transformFloat, w, h, fwd);
+    if (s.hasSelection) {
+      // Composite the transformed float over the vacated layer (straight over).
+      this.compositeStraightOver(layer.pixels, resampled);
+      if (this._transformMask) {
+        this.setSelection({ data: transformMaskAffine(this._transformMask, w, h, fwd), width: w, height: h });
+      }
+    } else {
+      // Whole-layer: the resampled float becomes the layer.
+      layer.pixels.data.set(resampled.data);
+    }
+
+    bridge.uploadLayer(layer.id, layer.pixels);
+    bridge.removeLayer(EditorState.TRANSFORM_FLOAT_ID);
+    // Record undo over the whole canvas (a transform can touch anything).
+    if (this._transformToken) {
+      this._transformToken.dirtyHint = { minX: 0, minY: 0, maxX: w - 1, maxY: h - 1 };
+      this.commitPixelEdit(this._transformToken, '自由变换');
+    }
+    this._transformFloat = null;
+    this._transformToken = null;
+    this._transformMask = null;
+    this.transformState = null;
+  }
+
+  // Cancel: restore the layer from the begin snapshot, drop the float.
+  cancelFreeTransform() {
+    const s = this.transformState;
+    const token = this._transformToken;
+    if (s && token) {
+      const layer = this.doc.layers.find(l => l.id === s.layerId);
+      if (layer?.pixels) {
+        layer.pixels.data.set(token.before);
+        bridge.uploadLayer(layer.id, layer.pixels);
+      }
+    }
+    bridge.removeLayer(EditorState.TRANSFORM_FLOAT_ID);
+    this._transformFloat = null;
+    this._transformToken = null;
+    this._transformMask = null;
+    this.transformState = null;
+  }
+
+  // Straight (non-premultiplied) source-over of `src` onto `dst`, both
+  // document-sized. Used to composite the transformed float back onto the layer.
+  private compositeStraightOver(dst: ImageData, src: ImageData) {
+    const d = dst.data, s = src.data;
+    for (let i = 0; i < d.length; i += 4) {
+      const sa = s[i + 3] / 255;
+      if (sa <= 0) continue;
+      const da = d[i + 3] / 255;
+      const outA = sa + da * (1 - sa);
+      if (outA <= 0) { d[i] = d[i + 1] = d[i + 2] = d[i + 3] = 0; continue; }
+      const inv = 1 / outA;
+      d[i] = Math.round((s[i] * sa + d[i] * da * (1 - sa)) * inv);
+      d[i + 1] = Math.round((s[i + 1] * sa + d[i + 1] * da * (1 - sa)) * inv);
+      d[i + 2] = Math.round((s[i + 2] * sa + d[i + 2] * da * (1 - sa)) * inv);
+      d[i + 3] = Math.round(outA * 255);
+    }
+  }
+
+  // Bounding box of a selection mask (>=1 coverage). Null if empty.
+  private maskBBoxOf(mask: Uint8Array, w: number, h: number) {
+    let minX = w, minY = h, maxX = -1, maxY = -1;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        if (mask[y * w + x] > 0) {
+          if (x < minX) minX = x; if (x > maxX) maxX = x;
+          if (y < minY) minY = y; if (y > maxY) maxY = y;
+        }
+      }
+    }
+    if (maxX < 0) return null;
+    return { minX, minY, maxX, maxY };
   }
 
   // ---- Adjustment preview (需求9) ---------------------------------------

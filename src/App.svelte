@@ -225,6 +225,12 @@
       return;
     }
 
+    // Free transform pending: Enter bakes, Esc cancels.
+    if (editor.hasTransformPending) {
+      if (e.key === 'Enter') { e.preventDefault(); editor.confirmTransformFn?.(); return; }
+      if (e.key === 'Escape') { e.preventDefault(); editor.cancelTransformFn?.(); return; }
+    }
+
     // Pending crop rect: Enter confirms, Esc cancels (需求2).
     if (editor.hasCropPending) {
       if (e.key === 'Enter') { e.preventDefault(); editor.confirmCropFn?.(); return; }

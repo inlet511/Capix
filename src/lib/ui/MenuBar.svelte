@@ -47,6 +47,8 @@
       { label: '撤销', run: () => editor.undo(), disabled: !editor.history.canUndo },
       { label: '重做', run: () => editor.redo(), disabled: !editor.history.canRedo },
       sep,
+      { label: '自由变换  Ctrl+T', run: () => editor.beginFreeTransform(), disabled: !editor.hasDocument },
+      sep,
       { label: '快捷键设置…', run: () => editor.openDialog('keybindings') },
       { label: '首选项…', run: () => editor.openDialog('preferences') },
     ]),
